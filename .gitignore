@@ -1,0 +1,32 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Instance/output data
+demos/output/
+*.png
+*.gif
+*.stl
+*.obj
+*.ply
+*.gcode
+*.cnc
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# uv
+uv.lock
