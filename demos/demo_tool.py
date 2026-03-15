@@ -42,11 +42,11 @@ def run(resolution: float = 0.5, output_dir: Path | None = None):
     for y in np.linspace(-8, 8, 5):
         s = np.array([-30.0, y, z_cut])
         e = np.array([30.0, y, z_cut])
-        apply_sweep(grid, tool, s, e)
+        apply_sweep(grid, tool.get_footprint(grid.resolution), s, e)
     for x in np.linspace(-25, 25, 8):
         s = np.array([x, -10.0, z_cut])
         e = np.array([x, 10.0, z_cut])
-        apply_sweep(grid, tool, s, e)
+        apply_sweep(grid, tool.get_footprint(grid.resolution), s, e)
 
     print(f"  After carving: {grid.fill_fraction()*100:.1f}% fill")
 

@@ -21,18 +21,24 @@ class VoxelGrid:
                     (workpiece centered at world origin, aligned with rotary axis).
         """
         self.resolution = resolution
-        self.shape = tuple(int(np.ceil(s / resolution)) for s in size_mm)
+        # Ensure odd voxel counts so that a voxel center aligns with each axis.
+        # This guarantees symmetric voxelization of shapes centered at the origin.
+        self.shape = tuple(
+            n if n % 2 == 1 else n + 1
+            for n in (int(np.ceil(s / resolution)) for s in size_mm)
+        )
         self.data = np.zeros(self.shape, dtype=np.uint8)
         self._dirty = True
 
         if origin is not None:
             self.origin = np.asarray(origin, dtype=np.float64)
         else:
-            # Center on all axes — workpiece origin at (0,0,0)
+            # Center so that the middle voxel's center is at (0,0,0).
+            actual_size = np.array(self.shape) * resolution
             self.origin = np.array([
-                -size_mm[0] / 2.0,
-                -size_mm[1] / 2.0,
-                -size_mm[2] / 2.0,
+                -actual_size[0] / 2.0,
+                -actual_size[1] / 2.0,
+                -actual_size[2] / 2.0,
             ], dtype=np.float64)
 
     @property

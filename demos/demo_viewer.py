@@ -127,7 +127,7 @@ def main():
 
         # Cut if space held
         if cutting:
-            result = engine.step(tool_pos, cutting=True)
+            result = engine.step(tool_pos, a_angle=0.0, cutting=True)
             if grid.dirty:
                 update_mesh()
 

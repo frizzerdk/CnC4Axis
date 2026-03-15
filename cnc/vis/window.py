@@ -21,6 +21,9 @@ class Viewport:
         self.line_renderer = LineRenderer(ctx)
         self._setup_scene_lines()
 
+        # Model matrix applied to mesh (e.g., workpiece rotation)
+        self.model_matrix: np.ndarray = np.eye(4, dtype=np.float32)
+
         # Additional mesh renderers for overlays (target shape, tool, etc.)
         self.overlay_renderers: list[tuple[MeshRenderer, dict]] = []
 
@@ -42,19 +45,19 @@ class Viewport:
         aspect = width / max(height, 1)
         view = self.camera.view_matrix()
         proj = self.camera.projection_matrix(aspect)
-        model = np.eye(4, dtype=np.float32)
+        identity = np.eye(4, dtype=np.float32)
         cam_pos = self.camera.position
 
-        # Lines (grid + axes)
-        self.line_renderer.render(model, view, proj)
+        # Lines (grid + axes) — always in world/machine space
+        self.line_renderer.render(identity, view, proj)
 
-        # Main mesh (stock)
-        self.mesh_renderer.render(model, view, proj, cam_pos)
+        # Main mesh (stock) — uses model_matrix (e.g., workpiece rotation)
+        self.mesh_renderer.render(self.model_matrix, view, proj, cam_pos)
 
         # Overlay meshes (target, tool, etc.)
         for renderer, params in self.overlay_renderers:
             self.ctx.enable(moderngl.BLEND)
-            renderer.render(model, view, proj, cam_pos, **params)
+            renderer.render(self.model_matrix, view, proj, cam_pos, **params)
             self.ctx.disable(moderngl.BLEND)
 
     def release(self):

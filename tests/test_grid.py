@@ -11,18 +11,21 @@ from demos.shapes import fill_sphere, fill_box
 class TestVoxelGrid:
     def test_empty_grid(self):
         grid = VoxelGrid(size_mm=(10, 10, 10), resolution=1.0)
-        assert grid.shape == (10, 10, 10)
+        # Odd voxel counts: ceil(10/1)=10, bumped to 11
+        assert grid.shape == (11, 11, 11)
         assert grid.count_material() == 0
         assert grid.fill_fraction() == 0.0
 
     def test_resolution(self):
         grid = VoxelGrid(size_mm=(10, 20, 30), resolution=0.5)
-        assert grid.shape == (20, 40, 60)
+        # ceil(10/0.5)=20→21, ceil(20/0.5)=40→41, ceil(30/0.5)=60→61
+        assert grid.shape == (21, 41, 61)
         assert grid.resolution == 0.5
 
     def test_origin_default_centered(self):
         grid = VoxelGrid(size_mm=(10, 10, 10), resolution=1.0)
-        np.testing.assert_allclose(grid.origin, [-5, -5, -5])
+        # 11 voxels * 1.0mm = 11mm → origin = -5.5
+        np.testing.assert_allclose(grid.origin, [-5.5, -5.5, -5.5])
 
     def test_world_to_index_roundtrip(self):
         grid = VoxelGrid(size_mm=(10, 10, 10), resolution=0.5)
@@ -52,7 +55,8 @@ class TestVoxelGrid:
 
     def test_in_bounds(self):
         grid = VoxelGrid(size_mm=(10, 10, 10), resolution=1.0)
-        indices = np.array([[0, 0, 0], [5, 5, 5], [-1, 0, 0], [10, 10, 10]])
+        # shape is (11,11,11), so valid indices are 0..10
+        indices = np.array([[0, 0, 0], [5, 5, 5], [-1, 0, 0], [11, 11, 11]])
         mask = grid.in_bounds(indices)
         assert mask.tolist() == [True, True, False, False]
 

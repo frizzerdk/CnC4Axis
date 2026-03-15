@@ -46,7 +46,7 @@ def run(resolution: float = 0.5, output_dir: Path | None = None):
             for y_machine in np.linspace(-8, 8, 5):
                 tool_machine = np.array([x, y_machine, z_cut])
                 tool_wp = machine_to_workpiece(tool_machine, a_angle)
-                apply_sweep(grid, tool, tool_wp, tool_wp)
+                apply_sweep(grid, tool.get_footprint(grid.resolution), tool_wp, tool_wp)
 
         print(f"  A={a_angle:3d}: {grid.fill_fraction()*100:.1f}% remaining")
 

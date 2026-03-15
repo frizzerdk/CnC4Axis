@@ -13,7 +13,7 @@ from pathlib import Path
 
 OUTPUT_DIR = Path(__file__).parent / "output"
 
-DEMO_DIRS = ["voxel", "tool", "helix", "coordinates", "simulation"]
+DEMO_DIRS = ["voxel", "tool", "helix", "coordinates", "simulation", "gcode"]
 
 
 def clear_output():
@@ -35,6 +35,7 @@ def main():
     from demos.demo_helix import run as run_helix
     from demos.demo_coordinates import run as run_coordinates
     from demos.demo_simulation import run as run_simulation
+    from demos.demo_gcode import run as run_gcode
 
     t_start = time.perf_counter()
     print(f"Resolution: {args.res} mm\n")
@@ -47,6 +48,7 @@ def main():
         ("Helix",       lambda: run_helix(resolution=args.res, output_dir=OUTPUT_DIR / "helix")),
         ("Coordinates", lambda: run_coordinates(output_dir=OUTPUT_DIR / "coordinates")),
         ("Simulation",  lambda: run_simulation(resolution=args.res, output_dir=OUTPUT_DIR / "simulation")),
+        ("G-code",      lambda: run_gcode(resolution=args.res, output_dir=OUTPUT_DIR / "gcode")),
     ]
 
     for name, fn in demos:

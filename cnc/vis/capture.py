@@ -76,7 +76,13 @@ class OffscreenRenderer:
         self.mesh_renderer = MeshRenderer(self.ctx)
         self.line_renderer = LineRenderer(self.ctx)
 
+        # Model matrix for stock mesh (e.g., workpiece rotation)
+        self.model_matrix: np.ndarray = np.eye(4, dtype=np.float32)
+
+        # Overlays that rotate with the stock (use model_matrix)
         self.overlay_renderers: list[tuple[MeshRenderer, dict]] = []
+        # Overlays in machine space (use identity) — e.g., tool
+        self.machine_overlay_renderers: list[tuple[MeshRenderer, dict]] = []
 
         self.axis_size = 20.0
         self.grid_z = -15.0  # floor grid Z position (below workpiece)
@@ -107,9 +113,16 @@ class OffscreenRenderer:
         self._scene_lines_dirty = True
 
     def add_overlay(self, color: tuple = (0.2, 0.8, 0.2),
-                    alpha: float = 0.3) -> MeshRenderer:
+                    alpha: float = 0.3, machine_space: bool = False) -> MeshRenderer:
+        """Add an overlay mesh renderer.
+
+        Args:
+            machine_space: If True, rendered with identity model (e.g., tool).
+                           If False, rendered with model_matrix (rotates with stock).
+        """
         renderer = MeshRenderer(self.ctx)
-        self.overlay_renderers.append((renderer, {'color': color, 'alpha': alpha}))
+        target = self.machine_overlay_renderers if machine_space else self.overlay_renderers
+        target.append((renderer, {'color': color, 'alpha': alpha}))
         return renderer
 
     def render_frame(self) -> Image.Image:
@@ -123,15 +136,25 @@ class OffscreenRenderer:
         aspect = self.width / self.height
         view = self.camera.view_matrix()
         proj = self.camera.projection_matrix(aspect)
-        model = np.eye(4, dtype=np.float32)
+        identity = np.eye(4, dtype=np.float32)
         cam_pos = self.camera.position
 
-        self.line_renderer.render(model, view, proj)
-        self.mesh_renderer.render(model, view, proj, cam_pos)
+        # Scene lines (grid, axes, chucks) — machine space
+        self.line_renderer.render(identity, view, proj)
 
+        # Stock mesh — rotated by model_matrix (workpiece rotation)
+        self.mesh_renderer.render(self.model_matrix, view, proj, cam_pos)
+
+        # Overlays that rotate with the stock
         for renderer, params in self.overlay_renderers:
             self.ctx.enable(moderngl.BLEND)
-            renderer.render(model, view, proj, cam_pos, **params)
+            renderer.render(self.model_matrix, view, proj, cam_pos, **params)
+            self.ctx.disable(moderngl.BLEND)
+
+        # Machine-space overlays (tool) — identity model
+        for renderer, params in self.machine_overlay_renderers:
+            self.ctx.enable(moderngl.BLEND)
+            renderer.render(identity, view, proj, cam_pos, **params)
             self.ctx.disable(moderngl.BLEND)
 
         # Read pixels
@@ -141,7 +164,7 @@ class OffscreenRenderer:
 
         # Draw axis labels as 2D text overlay
         if self.show_labels:
-            img = _draw_axis_labels(img, model, view, proj, self.axis_size)
+            img = _draw_axis_labels(img, identity, view, proj, self.axis_size)
 
         return img
 

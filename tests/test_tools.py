@@ -92,7 +92,7 @@ class TestSweep:
         tool = BallNose(radius=1.0, flute_length=5.0)
         start = np.array([0.0, -15.0, 0.0])
         end = np.array([0.0, 15.0, 0.0])
-        indices = sweep_line(grid, tool, start, end)
+        indices = sweep_line(grid, tool.get_footprint(grid.resolution), start, end)
         grid.subtract_indices(indices)
 
         after = grid.count_material()
@@ -104,7 +104,7 @@ class TestSweep:
 
         tool = BallNose(radius=1.0, flute_length=3.0)
         pos = np.array([0.0, 0.0, 0.0])
-        indices = sweep_line(grid, tool, pos, pos)
+        indices = sweep_line(grid, tool.get_footprint(grid.resolution), pos, pos)
         assert len(indices) > 0
 
 

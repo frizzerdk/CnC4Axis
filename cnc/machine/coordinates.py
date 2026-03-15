@@ -37,3 +37,49 @@ def workpiece_to_machine(position: np.ndarray, a_angle_deg: float,
         rotary_axis = SNAPMAKER_ARTISAN.axes.rotary
     rot = rotation_matrix_axis(a_angle_deg, axis=rotary_axis)
     return rot @ np.asarray(position, dtype=np.float64)
+
+
+def rotate_footprint(offsets: np.ndarray, a_angle_deg: float,
+                     rotary_axis: int | None = None) -> np.ndarray:
+    """Rotate tool footprint offsets to match the tool orientation in workpiece space.
+
+    The footprint is defined with the spindle along Z (axis 2).
+    When the workpiece rotates by A, the tool direction in workpiece space
+    is rotation(-A) @ [0,0,1]. The footprint offsets must be rotated
+    the same way so they align with the tool's actual cutting direction.
+
+    For 90-degree multiples this is an exact integer permutation.
+    For arbitrary angles, offsets are rounded to nearest integer.
+
+    Args:
+        offsets: (N, 3) int array of voxel index offsets.
+        a_angle_deg: A-axis angle in degrees.
+        rotary_axis: Which axis the A-axis rotates around (default: config).
+
+    Returns:
+        (N, 3) int array of rotated offsets.
+    """
+    if rotary_axis is None:
+        rotary_axis = SNAPMAKER_ARTISAN.axes.rotary
+    angle = a_angle_deg % 360
+    if angle == 0.0:
+        return offsets
+
+    rot = rotation_matrix_axis(-a_angle_deg, axis=rotary_axis)
+    rotated = (rot @ offsets.astype(np.float64).T).T
+    return np.round(rotated).astype(np.int64)
+
+
+def workpiece_model_matrix(a_angle_deg: float,
+                           rotary_axis: int | None = None) -> np.ndarray:
+    """4x4 model matrix that rotates workpiece geometry into machine space.
+
+    Use this to render the voxel mesh (in workpiece coords) in the machine
+    frame where the tool always approaches from Z+.
+    """
+    if rotary_axis is None:
+        rotary_axis = SNAPMAKER_ARTISAN.axes.rotary
+    rot3 = rotation_matrix_axis(a_angle_deg, axis=rotary_axis)
+    m = np.eye(4, dtype=np.float32)
+    m[:3, :3] = rot3.astype(np.float32)
+    return m
