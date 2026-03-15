@@ -1,92 +1,89 @@
-"""Demo: Tool geometry — compute footprints, test subtraction, and visualize."""
+"""Demo: Tool geometry — footprints, swept cuts, collision detection.
 
-import sys
+Usage: uv run python demos/demo_tool.py [--res 0.5] [--no-view]
+"""
+
+import argparse
 import time
+from pathlib import Path
+
 import numpy as np
 
 from cnc.voxel.grid import VoxelGrid
 from cnc.voxel.shapes import fill_cylinder
-from cnc.voxel.boolean import subtract_tool_footprint
 from cnc.tool.geometry import BallNose, FlatEndMill, VBit, ToolAssembly
 from cnc.tool.collision import check_collision
-from cnc.tool.sweep import sweep_line
+from cnc.tool.sweep import apply_sweep
 from cnc.surface.marching_cubes import extract_surface
+from cnc.machine.config import SNAPMAKER_ARTISAN
+
+AX = SNAPMAKER_ARTISAN.axes
+
+
+def run(resolution: float = 0.5, output_dir: Path | None = None):
+    """Run the tool demo. Returns the final grid."""
+    from demos.demo_common import stock_size, STOCK_RADIUS
+
+    grid = VoxelGrid(size_mm=stock_size(), resolution=resolution)
+    fill_cylinder(grid, axis=AX.rotary, radius=STOCK_RADIUS)
+    tool = BallNose(radius=2.0, flute_length=8.0)
+
+    # Print footprint info
+    for name, t in [
+        ("BallNose(r=2.0)", tool),
+        ("FlatEndMill(r=2.0)", FlatEndMill(radius=2.0, flute_length=10.0)),
+        ("VBit(60deg)", VBit(angle_deg=60.0, tip_radius=0.1, flute_length=5.0)),
+    ]:
+        fp = t.compute_footprint(resolution)
+        print(f"  {name}: {len(fp):,} voxels")
+
+    # Cross-hatch carving on the top surface
+    z_cut = grid.origin[AX.spindle] + grid.size_mm[AX.spindle] / 2.0 + STOCK_RADIUS - 4.0
+    for y in np.linspace(-8, 8, 5):
+        s = np.array([-30.0, y, z_cut])
+        e = np.array([30.0, y, z_cut])
+        apply_sweep(grid, tool, s, e)
+    for x in np.linspace(-25, 25, 8):
+        s = np.array([x, -10.0, z_cut])
+        e = np.array([x, 10.0, z_cut])
+        apply_sweep(grid, tool, s, e)
+
+    print(f"  After carving: {grid.fill_fraction()*100:.1f}% fill")
+
+    if output_dir:
+        from cnc.vis.capture import OffscreenRenderer
+        from demos.demo_common import setup_renderer
+
+        r = OffscreenRenderer(800, 600)
+        setup_renderer(r, grid)
+        r.camera.elevation = 40
+
+        result = extract_surface(grid)
+        r.mesh_renderer.update_mesh(*result)
+        r.save_screenshot(output_dir / "01_crosshatch.png")
+        r.save_turntable(output_dir / "02_crosshatch_turntable.gif", n_frames=36)
+        print(f"  -> {output_dir / '01_crosshatch.png'}")
+        print(f"  -> {output_dir / '02_crosshatch_turntable.gif'}")
+        r.release()
+
+    return grid
 
 
 def main():
-    show = "--no-view" not in sys.argv
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--res", type=float, default=0.5)
+    parser.add_argument("--no-view", action="store_true")
+    args = parser.parse_args()
 
-    print("=== Tool Geometry Demo ===\n")
-
-    resolution = 0.2
-
-    # Test each tool type
-    for name, tool in [
-        ("BallNose(r=1.5, fl=8)", BallNose(radius=1.5, flute_length=8.0)),
-        ("FlatEndMill(r=2.0, fl=10)", FlatEndMill(radius=2.0, flute_length=10.0)),
-        ("VBit(60deg, tip=0.1, fl=5)", VBit(angle_deg=60.0, tip_radius=0.1, flute_length=5.0)),
-    ]:
-        t0 = time.perf_counter()
-        footprint = tool.compute_footprint(resolution)
-        t1 = time.perf_counter()
-        print(f"{name}:")
-        print(f"  Footprint voxels: {len(footprint):,}")
-        print(f"  Compute time: {t1-t0:.3f}s")
-        if len(footprint) > 0:
-            mins = footprint.min(axis=0) * resolution
-            maxs = footprint.max(axis=0) * resolution
-            print(f"  Extent (mm): {mins} to {maxs}")
-        print()
-
-    # Test tool sweep on a cylinder
-    print("--- Sweep Test ---")
-    grid = VoxelGrid(size_mm=(30.0, 70.0, 30.0), resolution=0.5)
-    fill_cylinder(grid, axis=1, radius=12.0)
-    before = grid.count_material()
-
-    tool = BallNose(radius=1.5, flute_length=8.0)
-    start = np.array([0.0, -30.0, 15.0])
-    end = np.array([0.0, 30.0, 15.0])
-
-    print(f"Sweeping BallNose along Y axis ({np.linalg.norm(end-start):.0f}mm)...")
+    import time
+    print("=== Tool Demo ===")
     t0 = time.perf_counter()
-    indices = sweep_line(grid, tool, start, end)
-    grid.subtract_indices(indices)
-    t1 = time.perf_counter()
-    after = grid.count_material()
-    print(f"  Sweep voxels: {len(indices):,}")
-    print(f"  Voxels removed: {before - after:,}")
-    print(f"  Time: {t1-t0:.3f}s\n")
+    grid = run(resolution=args.res)
+    print(f"=== Done [{time.perf_counter() - t0:.2f}s] ===")
 
-    # Add more cuts at different positions for visual interest
-    for x_off in [-5, 5]:
-        s = np.array([x_off, -30.0, 15.0])
-        e = np.array([x_off, 30.0, 15.0])
-        idx = sweep_line(grid, tool, s, e)
-        grid.subtract_indices(idx)
-
-    # Test collision detection
-    print("--- Collision Test ---")
-    assembly = ToolAssembly(cutter=tool, shaft_radius=3.0, shaft_length=20.0)
-    shaft_fp = assembly.shaft_footprint(0.5)
-    print(f"Shaft footprint voxels: {len(shaft_fp):,}")
-
-    pos_inside = np.array([0.0, 0.0, 5.0])
-    result = check_collision(grid, assembly, pos_inside)
-    print(f"Tool at Z=5mm (inside stock): collision={result['shaft_collision']}, "
-          f"count={result['collision_count']}")
-
-    pos_above = np.array([0.0, 0.0, 25.0])
-    result = check_collision(grid, assembly, pos_above)
-    print(f"Tool at Z=25mm (above stock): collision={result['shaft_collision']}, "
-          f"count={result['collision_count']}")
-
-    print("\n=== Done ===")
-
-    if show:
-        print("\nOpening viewer... (close window or press ESC to exit)")
+    if not args.no_view:
         from demos.viewer_utils import show_grid
-        show_grid(grid, title="Tool Demo: Cylinder with swept cuts")
+        show_grid(grid, title="Tool Demo")
 
 
 if __name__ == '__main__':

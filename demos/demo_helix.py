@@ -1,47 +1,62 @@
-"""Demo: DNA helix shape generation, stats, and visualization."""
+"""Demo: DNA helix shape generation and visualization.
 
-import sys
+Usage: uv run python demos/demo_helix.py [--res 0.5] [--no-view]
+"""
+
+import argparse
 import time
-import numpy as np
+from pathlib import Path
 
 from cnc.voxel.grid import VoxelGrid
-from cnc.voxel.shapes import fill_dna_helix
+from demos.shapes import fill_dna_helix
 from cnc.surface.marching_cubes import extract_surface
+from cnc.machine.config import SNAPMAKER_ARTISAN
+
+AX = SNAPMAKER_ARTISAN.axes
+
+
+def run(resolution: float = 0.5, output_dir: Path | None = None):
+    """Run the helix demo. Returns the final grid."""
+    grid = VoxelGrid(size_mm=(25.0, 24.0, 24.0), resolution=resolution)
+
+    t0 = time.perf_counter()
+    fill_dna_helix(grid, helix_radius=6.0, strand_radius=1.8,
+                   rung_radius=1.2, pitch=25.0, rungs_per_turn=5,
+                   axis=AX.rotary)
+    print(f"  Generated in {time.perf_counter()-t0:.1f}s: {grid.count_material():,} voxels")
+
+    if output_dir:
+        from cnc.vis.capture import OffscreenRenderer
+        from demos.demo_common import setup_renderer
+
+        r = OffscreenRenderer(800, 600)
+        setup_renderer(r, grid, radius=6.0 + 1.8)
+        r.camera.elevation = 15
+
+        result = extract_surface(grid)
+        r.mesh_renderer.update_mesh(*result)
+        r.save_screenshot(output_dir / "01_helix.png")
+        r.save_turntable(output_dir / "02_helix_turntable.gif", n_frames=36)
+        print(f"  -> {output_dir / '01_helix.png'}")
+        print(f"  -> {output_dir / '02_helix_turntable.gif'}")
+        r.release()
+
+    return grid
 
 
 def main():
-    show = "--no-view" not in sys.argv
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--res", type=float, default=0.5)
+    parser.add_argument("--no-view", action="store_true")
+    args = parser.parse_args()
 
-    print("=== DNA Helix Demo ===\n")
-
-    # Use coarser resolution for speed in demo
-    grid = VoxelGrid(size_mm=(30.0, 70.0, 30.0), resolution=0.5)
-    print(f"Grid shape: {grid.shape}")
-    print(f"Memory: {grid.data.nbytes / 1e6:.1f} MB")
-
-    print("\nGenerating DNA helix...")
+    import time
+    print("=== Helix Demo ===")
     t0 = time.perf_counter()
-    fill_dna_helix(grid, helix_radius=8.0, strand_radius=2.0,
-                   rung_radius=1.5, pitch=20.0, rungs_per_turn=5)
-    t1 = time.perf_counter()
-    print(f"  Done in {t1-t0:.1f}s")
-    print(f"  Material voxels: {grid.count_material():,}")
-    print(f"  Fill: {grid.fill_fraction()*100:.1f}%")
+    grid = run(resolution=args.res)
+    print(f"=== Done [{time.perf_counter() - t0:.2f}s] ===")
 
-    print("\nExtracting surface...")
-    t0 = time.perf_counter()
-    result = extract_surface(grid)
-    t1 = time.perf_counter()
-    if result:
-        verts, faces, normals = result
-        print(f"  Done in {t1-t0:.3f}s")
-        print(f"  Vertices: {len(verts):,}")
-        print(f"  Triangles: {len(faces):,}")
-
-    print("\n=== Done ===")
-
-    if show:
-        print("\nOpening viewer... (close window or press ESC to exit)")
+    if not args.no_view:
         from demos.viewer_utils import show_grid
         show_grid(grid, title="DNA Helix")
 

@@ -36,27 +36,8 @@ class BallNose(ToolProfile):
         self.flute_length = flute_length
 
     def compute_footprint(self, resolution: float) -> np.ndarray:
-        r = self.radius
-        r_vox = int(np.ceil(r / resolution))
-        h_vox = int(np.ceil(self.flute_length / resolution))
-
-        offsets = []
-        # Hemisphere tip (center at z=0, hemisphere goes downward)
-        for ix in range(-r_vox, r_vox + 1):
-            for iy in range(-r_vox, r_vox + 1):
-                xy_dist_sq = (ix * resolution)**2 + (iy * resolution)**2
-                if xy_dist_sq > r**2:
-                    continue
-                # Hemisphere: z from -sqrt(r^2 - xy_dist^2) to 0
-                z_min = -np.sqrt(max(0, r**2 - xy_dist_sq))
-                z_min_vox = int(np.floor(z_min / resolution))
-                for iz in range(z_min_vox, 1):
-                    offsets.append([ix, iy, iz])
-                # Cylinder above: z from 0 to flute_length
-                for iz in range(1, h_vox + 1):
-                    offsets.append([ix, iy, iz])
-
-        return np.array(offsets, dtype=np.int64) if offsets else np.zeros((0, 3), dtype=np.int64)
+        from cnc.numba_kernels import _compute_ballnose_footprint
+        return _compute_ballnose_footprint(self.radius, self.flute_length, resolution)
 
 
 class FlatEndMill(ToolProfile):
@@ -67,19 +48,8 @@ class FlatEndMill(ToolProfile):
         self.flute_length = flute_length
 
     def compute_footprint(self, resolution: float) -> np.ndarray:
-        r = self.radius
-        r_vox = int(np.ceil(r / resolution))
-        h_vox = int(np.ceil(self.flute_length / resolution))
-
-        offsets = []
-        for ix in range(-r_vox, r_vox + 1):
-            for iy in range(-r_vox, r_vox + 1):
-                if (ix * resolution)**2 + (iy * resolution)**2 > r**2:
-                    continue
-                for iz in range(0, h_vox + 1):
-                    offsets.append([ix, iy, iz])
-
-        return np.array(offsets, dtype=np.int64) if offsets else np.zeros((0, 3), dtype=np.int64)
+        from cnc.numba_kernels import _compute_flatend_footprint
+        return _compute_flatend_footprint(self.radius, self.flute_length, resolution)
 
 
 class VBit(ToolProfile):

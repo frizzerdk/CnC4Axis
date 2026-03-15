@@ -10,11 +10,8 @@ def sweep_line(grid: VoxelGrid, tool: ToolProfile,
                start: np.ndarray, end: np.ndarray) -> np.ndarray:
     """Compute all voxel indices swept by a tool moving in a straight line.
 
-    Args:
-        grid: The voxel grid (for resolution and coordinate transforms).
-        tool: The tool profile.
-        start: Start position in world coords (3,).
-        end: End position in world coords (3,).
+    Reference implementation — builds full index array with deduplication.
+    Correct but slow at fine resolutions. Use apply_sweep() for performance.
 
     Returns:
         (N, 3) int array of unique voxel indices to subtract.
@@ -25,11 +22,9 @@ def sweep_line(grid: VoxelGrid, tool: ToolProfile,
 
     dist = np.linalg.norm(end - start)
     if dist < 1e-10:
-        # Stationary: just the footprint at this position
         center_idx = grid.world_to_index(start)[0]
         return footprint + center_idx
 
-    # Sample positions along the line at half-voxel intervals
     step = grid.resolution / 2.0
     n_steps = max(1, int(np.ceil(dist / step)))
     t_values = np.linspace(0, 1, n_steps + 1)
@@ -41,13 +36,56 @@ def sweep_line(grid: VoxelGrid, tool: ToolProfile,
         all_indices.append(footprint + center_idx)
 
     combined = np.vstack(all_indices)
-    # Remove duplicates
     unique = np.unique(combined, axis=0)
     return unique
 
 
 def apply_sweep(grid: VoxelGrid, tool: ToolProfile,
                 start: np.ndarray, end: np.ndarray):
-    """Sweep a tool along a line and subtract from the grid."""
-    indices = sweep_line(grid, tool, start, end)
-    grid.subtract_indices(indices)
+    """Sweep a tool along a line and subtract from the grid.
+
+    Fast path: writes directly into the grid at each sampled position,
+    avoiding the massive vstack + unique bottleneck.
+    Setting a voxel to 0 is idempotent, so overlapping writes are fine.
+    """
+    start = np.asarray(start, dtype=np.float64)
+    end = np.asarray(end, dtype=np.float64)
+    footprint = tool.get_footprint(grid.resolution)
+
+    dist = np.linalg.norm(end - start)
+    if dist < 1e-10:
+        center_idx = grid.world_to_index(start)[0]
+        _subtract_footprint_direct(grid, footprint, center_idx)
+        return
+
+    step = grid.resolution / 2.0
+    n_steps = max(1, int(np.ceil(dist / step)))
+
+    # Precompute all center indices at once
+    t_values = np.linspace(0, 1, n_steps + 1)
+    positions = start[np.newaxis, :] + t_values[:, np.newaxis] * (end - start)[np.newaxis, :]
+    center_indices = grid.world_to_index(positions)
+
+    # Deduplicate center indices (consecutive steps often land on the same voxel)
+    # Only keep steps where the center actually moved to a new voxel
+    mask = np.ones(len(center_indices), dtype=bool)
+    mask[1:] = np.any(center_indices[1:] != center_indices[:-1], axis=1)
+    unique_centers = center_indices[mask]
+
+    # Apply footprint at each unique center directly into the grid
+    shape = np.array(grid.shape)
+    for center in unique_centers:
+        _subtract_footprint_direct(grid, footprint, center)
+
+    grid._dirty = True
+
+
+def _subtract_footprint_direct(grid: VoxelGrid, footprint: np.ndarray,
+                                center_idx: np.ndarray):
+    """Subtract a footprint at a center position directly into the grid."""
+    from cnc.numba_kernels import _subtract_footprint_numba
+    _subtract_footprint_numba(
+        grid.data, footprint,
+        np.asarray(center_idx, dtype=np.int64),
+        np.array(grid.shape, dtype=np.int64),
+    )

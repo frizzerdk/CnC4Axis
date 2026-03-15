@@ -1,46 +1,45 @@
-"""Demo: Coordinate transforms — verify rotations work correctly."""
+"""Demo: Coordinate transforms -- verify rotations work correctly.
+
+Usage: uv run python demos/demo_coordinates.py
+"""
+
+from pathlib import Path
 
 import numpy as np
 
-from cnc.machine.coordinates import (
-    machine_to_workpiece, workpiece_to_machine,
-    rotation_matrix_axis,
-)
+from cnc.machine.config import SNAPMAKER_ARTISAN
+from cnc.machine.coordinates import machine_to_workpiece, workpiece_to_machine, rotation_matrix_axis
+
+AX = SNAPMAKER_ARTISAN.axes
 
 
-def main():
-    print("=== Coordinate Transform Demo ===\n")
-
-    # Test point: tool at (10, 0, 20) in machine space
+def run(output_dir: Path | None = None, **kwargs):
+    """Run the coordinates demo."""
     tool_pos = np.array([10.0, 0.0, 20.0])
-    print(f"Tool in machine coords: {tool_pos}")
+    lines = [f"Tool in machine coords: {tool_pos}"]
+    lines.append(f"Rotary axis: index={AX.rotary}\n")
 
-    # Rotate workpiece by various A angles
     for angle in [0, 45, 90, 180, 270]:
-        wp = machine_to_workpiece(tool_pos, angle, rotary_axis=1)
-        print(f"  A={angle:3d}° -> workpiece coords: [{wp[0]:7.2f}, {wp[1]:7.2f}, {wp[2]:7.2f}]")
-
-    print()
-
-    # Verify roundtrip
-    print("Roundtrip test (machine -> workpiece -> machine):")
-    for angle in [0, 37, 90, 180, 275]:
         wp = machine_to_workpiece(tool_pos, angle)
         back = workpiece_to_machine(wp, angle)
         error = np.linalg.norm(back - tool_pos)
-        print(f"  A={angle:3d}°: error = {error:.2e}")
+        lines.append(f"  A={angle:3d} -> workpiece: [{wp[0]:7.2f}, {wp[1]:7.2f}, {wp[2]:7.2f}]  "
+                     f"roundtrip error: {error:.2e}")
 
-    print()
+    text = "\n".join(lines)
+    print(text)
 
-    # Show rotation matrices
-    print("Rotation matrices:")
-    for angle in [90, 180]:
-        R = rotation_matrix_axis(angle, axis=1)
-        print(f"  Y-rotation {angle}°:")
-        for row in R:
-            print(f"    [{row[0]:6.3f}, {row[1]:6.3f}, {row[2]:6.3f}]")
+    if output_dir:
+        (output_dir / "transforms.txt").write_text(text)
+        print(f"\n  -> {output_dir / 'transforms.txt'}")
 
-    print("\n=== Done ===")
+
+def main():
+    import time
+    print("=== Coordinates Demo ===")
+    t0 = time.perf_counter()
+    run()
+    print(f"\n=== Done [{time.perf_counter() - t0:.2f}s] ===")
 
 
 if __name__ == '__main__':

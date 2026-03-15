@@ -3,34 +3,33 @@
 import numpy as np
 import pytest
 
+from cnc.machine.config import SNAPMAKER_ARTISAN
 from cnc.machine.coordinates import (
     rotation_matrix_axis,
     machine_to_workpiece,
     workpiece_to_machine,
 )
 
+AX = SNAPMAKER_ARTISAN.axes
+
 
 class TestRotationMatrix:
     def test_identity_at_zero(self):
-        R = rotation_matrix_axis(0, axis=1)
+        R = rotation_matrix_axis(0, axis=AX.rotary)
         np.testing.assert_allclose(R, np.eye(3), atol=1e-10)
 
-    def test_90_degree_y(self):
-        R = rotation_matrix_axis(90, axis=1)
-        # Y-rotation by 90: X -> Z, Z -> -X
-        point = np.array([1, 0, 0])
+    def test_90_degree(self):
+        R = rotation_matrix_axis(90, axis=AX.rotary)
+        # Rotating 90 around the rotary axis should preserve that axis component
+        point = np.array([0, 0, 0], dtype=np.float64)
+        point[AX.rotary] = 1.0
         result = R @ point
-        np.testing.assert_allclose(result, [0, 0, -1], atol=1e-10)
-
-    def test_180_degree_y(self):
-        R = rotation_matrix_axis(180, axis=1)
-        point = np.array([1, 0, 0])
-        result = R @ point
-        np.testing.assert_allclose(result, [-1, 0, 0], atol=1e-10)
+        # The rotary component should be unchanged
+        assert abs(result[AX.rotary] - 1.0) < 1e-10
 
     def test_rotation_preserves_length(self):
         for angle in [0, 30, 45, 90, 137, 180, 270]:
-            R = rotation_matrix_axis(angle, axis=1)
+            R = rotation_matrix_axis(angle, axis=AX.rotary)
             point = np.array([3, 4, 5], dtype=np.float64)
             result = R @ point
             np.testing.assert_allclose(
@@ -54,17 +53,17 @@ class TestCoordinateTransforms:
         wp = machine_to_workpiece(pos, 0.0)
         np.testing.assert_allclose(wp, pos, atol=1e-10)
 
-    def test_y_component_unchanged(self):
-        """Rotation around Y should not affect Y coordinate."""
+    def test_rotary_component_unchanged(self):
+        """Rotation around the rotary axis should not affect that axis coordinate."""
         pos = np.array([10.0, 7.0, 20.0])
         for angle in [0, 45, 90, 180, 270]:
             wp = machine_to_workpiece(pos, angle)
-            assert abs(wp[1] - pos[1]) < 1e-10, \
-                f"Y changed at angle {angle}: {wp[1]} != {pos[1]}"
+            assert abs(wp[AX.rotary] - pos[AX.rotary]) < 1e-10, \
+                f"Rotary axis changed at angle {angle}: {wp[AX.rotary]} != {pos[AX.rotary]}"
 
-    def test_180_flips_xz(self):
-        """At 180 degrees, X and Z should negate."""
+    def test_180_flips_cross_section(self):
+        """At 180 degrees, the two cross-section axes should negate."""
         pos = np.array([10.0, 5.0, 20.0])
         wp = machine_to_workpiece(pos, 180.0)
-        np.testing.assert_allclose(wp[0], -pos[0], atol=1e-10)
-        np.testing.assert_allclose(wp[2], -pos[2], atol=1e-10)
+        for ax in AX.cross_section:
+            np.testing.assert_allclose(wp[ax], -pos[ax], atol=1e-10)

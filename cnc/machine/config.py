@@ -1,24 +1,45 @@
 """Machine configuration parameters."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Axes:
+    """Semantic axis mapping — which physical axis serves which role.
+
+    Defines the relationship between machine roles and axis indices (0=X, 1=Y, 2=Z).
+    All axis-dependent code should reference these roles, never hardcoded indices.
+    """
+    rotary: int = 0    # workpiece long axis, A-axis rotation (X)
+    cross: int = 1     # cross-feed perpendicular to rotary (Y)
+    spindle: int = 2   # tool plunge axis (Z)
+
+    @property
+    def names(self) -> dict[int, str]:
+        return {self.rotary: 'rotary', self.cross: 'cross', self.spindle: 'spindle'}
+
+    @property
+    def cross_section(self) -> tuple[int, int]:
+        """The two axes perpendicular to the rotary axis."""
+        return (self.cross, self.spindle)
 
 
 @dataclass
 class MachineConfig:
     """Configuration for a specific CNC machine.
 
-    Coordinate conventions:
+    Snapmaker Artisan coordinate conventions:
         X: toolhead left(-) / right(+) along gantry
         Y: bed front(-) / back(+)
         Z: spindle up(+) / down(-), Z=0 at work surface, negative = plunge
         A: rotation in degrees, axis parallel to X
     """
     name: str
-    work_volume: tuple[float, float, float]  # X, Y, Z in mm
-    rotary_axis: int  # 0=X, 1=Y, 2=Z — which linear axis the rotary is parallel to
-    max_feedrate: float  # mm/min
-    max_spindle_rpm: int
-    safe_retract_z: float  # mm above work origin for safe moves (positive)
+    axes: Axes = field(default_factory=Axes)
+    work_volume: tuple[float, float, float] = (400.0, 400.0, 400.0)
+    max_feedrate: float = 6000.0       # mm/min
+    max_spindle_rpm: int = 12000
+    safe_retract_z: float = 30.0       # mm above work origin for safe moves
 
     def __repr__(self):
         return f"MachineConfig({self.name})"
@@ -30,9 +51,5 @@ class MachineConfig:
 # Z=0 at stock surface, Z negative = plunge into material
 SNAPMAKER_ARTISAN = MachineConfig(
     name="Snapmaker Artisan",
-    work_volume=(400.0, 400.0, 400.0),
-    rotary_axis=0,  # A-axis parallel to X
-    max_feedrate=6000.0,
-    max_spindle_rpm=12000,
-    safe_retract_z=30.0,
+    axes=Axes(rotary=0, cross=1, spindle=2),
 )

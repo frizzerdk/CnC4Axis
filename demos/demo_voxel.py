@@ -1,76 +1,81 @@
-"""Demo: Voxel grid basics — create shapes, extract surfaces, print stats, and visualize."""
+"""Demo: Voxel grid basics — create shapes, boolean ops, visualize.
 
-import sys
-import time
+Usage: uv run python demos/demo_voxel.py [--res 0.5] [--no-view]
+"""
+
+import argparse
+from pathlib import Path
+
 import numpy as np
 
 from cnc.voxel.grid import VoxelGrid
-from cnc.voxel.shapes import fill_cylinder, fill_sphere, fill_box
+from cnc.voxel.shapes import fill_cylinder
 from cnc.voxel.boolean import subtract_sphere
+from demos.shapes import fill_sphere
 from cnc.surface.marching_cubes import extract_surface
+from cnc.machine.config import SNAPMAKER_ARTISAN
+
+AX = SNAPMAKER_ARTISAN.axes
+STOCK_RADIUS = 12.0
+
+
+def run(resolution: float = 0.5, output_dir: Path | None = None):
+    """Run the voxel demo. Returns the final grid."""
+    size = [30.0, 30.0, 30.0]
+    size[AX.rotary] = 70.0
+
+    grid = VoxelGrid(size_mm=tuple(size), resolution=resolution)
+    fill_cylinder(grid, axis=AX.rotary, radius=STOCK_RADIUS)
+    print(f"  Cylinder: {grid.count_material():,} voxels, {grid.fill_fraction()*100:.1f}% fill")
+
+    # Subtract spheres
+    center = grid.origin + grid.size_mm / 2.0
+    subtract_sphere(grid, center, 8.0)
+    for offset in [[15, -8, 0], [-15, 8, 0], [0, 0, 8], [0, 0, -8]]:
+        subtract_sphere(grid, center + np.array(offset, dtype=np.float64), 5.0)
+
+    if output_dir:
+        from cnc.vis.capture import OffscreenRenderer
+        from demos.demo_common import setup_renderer
+
+        r = OffscreenRenderer(800, 600)
+        setup_renderer(r, grid, radius=STOCK_RADIUS)
+
+        # Before cuts
+        grid_stock = VoxelGrid(size_mm=tuple(size), resolution=resolution)
+        fill_cylinder(grid_stock, axis=AX.rotary, radius=STOCK_RADIUS)
+        result = extract_surface(grid_stock)
+        r.mesh_renderer.update_mesh(*result)
+        r.save_screenshot(output_dir / "01_cylinder.png")
+        print(f"  -> {output_dir / '01_cylinder.png'}")
+
+        # After cuts
+        result = extract_surface(grid)
+        r.mesh_renderer.update_mesh(*result)
+        r.save_screenshot(output_dir / "02_multi_cut.png")
+        r.save_turntable(output_dir / "03_turntable.gif", n_frames=36)
+        print(f"  -> {output_dir / '02_multi_cut.png'}")
+        print(f"  -> {output_dir / '03_turntable.gif'}")
+        r.release()
+
+    return grid
 
 
 def main():
-    show = "--no-view" not in sys.argv
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--res", type=float, default=0.5)
+    parser.add_argument("--no-view", action="store_true")
+    args = parser.parse_args()
 
-    print("=== Voxel Grid Demo ===\n")
-
-    # Create a grid for a small workpiece
-    grid = VoxelGrid(size_mm=(30.0, 70.0, 30.0), resolution=0.2)
-    print(f"Grid shape: {grid.shape}")
-    print(f"Grid size (mm): {grid.size_mm}")
-    print(f"Resolution: {grid.resolution} mm")
-    print(f"Memory: {grid.data.nbytes / 1e6:.1f} MB")
-    print(f"Fill: {grid.fill_fraction()*100:.1f}%\n")
-
-    # Fill with a cylinder (stock material)
-    print("Filling cylinder...")
+    import time
+    print("=== Voxel Demo ===")
     t0 = time.perf_counter()
-    fill_cylinder(grid, axis=1, radius=12.0)
-    t1 = time.perf_counter()
-    print(f"  Done in {t1-t0:.3f}s")
-    print(f"  Material voxels: {grid.count_material():,}")
-    print(f"  Fill: {grid.fill_fraction()*100:.1f}%\n")
+    grid = run(resolution=args.res)
+    print(f"=== Done [{time.perf_counter() - t0:.2f}s] ===")
 
-    # Extract surface mesh
-    print("Extracting surface (marching cubes)...")
-    t0 = time.perf_counter()
-    result = extract_surface(grid)
-    t1 = time.perf_counter()
-    if result:
-        verts, faces, normals = result
-        print(f"  Done in {t1-t0:.3f}s")
-        print(f"  Vertices: {len(verts):,}")
-        print(f"  Triangles: {len(faces):,}")
-        print(f"  Bounds: {verts.min(axis=0)} to {verts.max(axis=0)}")
-    print()
-
-    # Subtract a sphere (simulate a cut)
-    print("Subtracting sphere (r=5mm) at center...")
-    center = grid.origin + grid.size_mm / 2.0
-    t0 = time.perf_counter()
-    subtract_sphere(grid, center, 5.0)
-    t1 = time.perf_counter()
-    print(f"  Done in {t1-t0:.3f}s")
-    print(f"  Material voxels: {grid.count_material():,}")
-
-    # Re-extract surface
-    print("Re-extracting surface...")
-    t0 = time.perf_counter()
-    result = extract_surface(grid)
-    t1 = time.perf_counter()
-    if result:
-        verts, faces, normals = result
-        print(f"  Done in {t1-t0:.3f}s")
-        print(f"  Vertices: {len(verts):,}")
-        print(f"  Triangles: {len(faces):,}")
-
-    print("\n=== Done ===")
-
-    if show:
-        print("\nOpening viewer... (close window or press ESC to exit)")
+    if not args.no_view:
         from demos.viewer_utils import show_grid
-        show_grid(grid, title="Voxel Demo: Cylinder with sphere cut")
+        show_grid(grid, title="Voxel Demo")
 
 
 if __name__ == '__main__':

@@ -4,7 +4,8 @@ import numpy as np
 import pytest
 
 from cnc.voxel.grid import VoxelGrid
-from cnc.voxel.shapes import fill_sphere, fill_cylinder
+from cnc.voxel.shapes import fill_cylinder
+from demos.shapes import fill_sphere
 from cnc.surface.marching_cubes import extract_surface
 
 

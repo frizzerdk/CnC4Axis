@@ -11,6 +11,7 @@ from cnc.tool.geometry import BallNose, ToolAssembly
 from cnc.tool.collision import check_collision
 from cnc.vis.window import CNCWindow
 from cnc.sim.engine import SimEngine
+from cnc.machine.config import SNAPMAKER_ARTISAN
 
 
 def main():
@@ -29,7 +30,7 @@ def main():
     # Create stock
     resolution = 0.5  # coarser for interactive speed
     grid = VoxelGrid(size_mm=(30.0, 70.0, 30.0), resolution=resolution)
-    fill_cylinder(grid, axis=1, radius=12.0)
+    fill_cylinder(grid, axis=SNAPMAKER_ARTISAN.axes.rotary, radius=12.0)
 
     # Create tool
     tool = BallNose(radius=2.0, flute_length=10.0)
@@ -64,7 +65,7 @@ def main():
     def make_tool_mesh(pos, radius=2.0):
         """Create a small sphere mesh at the tool position."""
         from cnc.voxel.grid import VoxelGrid as VG
-        from cnc.voxel.shapes import fill_sphere
+        from demos.shapes import fill_sphere
         from cnc.surface.marching_cubes import extract_surface as mc
         g = VG(size_mm=(radius*4, radius*4, radius*4), resolution=resolution,
                origin=pos - radius*2)
@@ -89,7 +90,7 @@ def main():
         elif symbol == key.R:
             # Reset stock
             grid.data[:] = 0
-            fill_cylinder(grid, axis=1, radius=12.0)
+            fill_cylinder(grid, axis=SNAPMAKER_ARTISAN.axes.rotary, radius=12.0)
             update_mesh()
 
     def on_key_release(symbol, modifiers):
