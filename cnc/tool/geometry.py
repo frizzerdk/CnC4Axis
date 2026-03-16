@@ -133,3 +133,31 @@ class ToolAssembly:
                     offsets.append([ix, iy, iz])
 
         return np.array(offsets, dtype=np.int64) if offsets else np.zeros((0, 3), dtype=np.int64)
+
+    def holder_footprint(self, resolution: float) -> np.ndarray:
+        """Holder cylinder starting above the shaft."""
+        r = self.holder_radius
+        r_vox = int(np.ceil(r / resolution))
+        cutter_top = int(np.ceil(self.cutter.flute_length / resolution))
+        shaft_top = cutter_top + int(np.ceil(self.shaft_length / resolution))
+        h_vox = int(np.ceil(self.holder_length / resolution))
+
+        offsets = []
+        for ix in range(-r_vox, r_vox + 1):
+            for iy in range(-r_vox, r_vox + 1):
+                if (ix * resolution)**2 + (iy * resolution)**2 > r**2:
+                    continue
+                for iz in range(shaft_top + 1, shaft_top + h_vox + 1):
+                    offsets.append([ix, iy, iz])
+
+        return np.array(offsets, dtype=np.int64) if offsets else np.zeros((0, 3), dtype=np.int64)
+
+    def nogo_footprint(self, resolution: float) -> np.ndarray:
+        """Combined shaft + holder footprint (everything above the cutter)."""
+        shaft = self.shaft_footprint(resolution)
+        holder = self.holder_footprint(resolution)
+        if len(shaft) == 0:
+            return holder
+        if len(holder) == 0:
+            return shaft
+        return np.vstack([shaft, holder])

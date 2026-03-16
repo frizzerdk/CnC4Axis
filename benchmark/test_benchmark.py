@@ -5,10 +5,11 @@ import pytest
 
 from cnc.voxel.grid import VoxelGrid
 from cnc.voxel.shapes import fill_cylinder
-from cnc.tool.geometry import BallNose
+from cnc.tool.geometry import BallNose, ToolAssembly
+from cnc.gcode.types import GCodeProgram, GMove
 from cnc.machine.config import SNAPMAKER_ARTISAN
 
-from benchmark.score import score_result
+from benchmark.score import score_result, check_x_progression, compute_combined_score
 from benchmark.voxelize import make_helix_reference
 from benchmark.runner import run_benchmark
 
@@ -182,3 +183,184 @@ class TestToolpath:
         assert 'penalty' in score
         assert 'accuracy' in score
         assert 0 <= score['accuracy'] <= 1.0
+
+    def test_combined_score_returned(self):
+        """Full pipeline returns combined score with pass/fail checks."""
+        ref = make_helix_reference(resolution=2.0, stock_length=70.0,
+                                   stock_diameter=35.0)
+        tool = BallNose(radius=2.0, flute_length=8.0)
+
+        result = run_benchmark(
+            reference=ref,
+            stock_radius=35.0 / 2.0,
+            tool=tool,
+            angles=[0, 90, 180, 270],
+            stepover=2.0,
+        )
+
+        assert 'combined' in result
+        combined = result['combined']
+        assert 'collision_free' in combined
+        assert 'overcut_free' in combined
+        assert 'x_ordered' in combined
+        assert 'combined_score' in combined
+        assert 0 <= combined['combined_score'] <= 100
+
+
+class TestXProgression:
+    def _make_program(self, x_values):
+        """Helper: make a program with moves at given X positions."""
+        moves = []
+        for x in x_values:
+            moves.append(GMove(
+                target=np.array([x, 0.0, 0.0]),
+                feedrate=600.0,
+                raw=f"G1 X{x} F600",
+            ))
+        return GCodeProgram(moves=moves)
+
+    def test_monotonic_passes(self):
+        prog = self._make_program([0, 5, 10, 15, 20])
+        assert check_x_progression(prog) is True
+
+    def test_small_zigzag_passes(self):
+        """Small backward jumps within tolerance are OK."""
+        prog = self._make_program([0, 5, 4, 10, 9, 15])
+        assert check_x_progression(prog, tolerance_mm=5.0) is True
+
+    def test_large_backward_jump_fails(self):
+        """Jumping back more than tolerance fails."""
+        prog = self._make_program([0, 10, 20, 5, 25])
+        assert check_x_progression(prog, tolerance_mm=5.0) is False
+
+    def test_empty_program_passes(self):
+        prog = GCodeProgram(moves=[])
+        assert check_x_progression(prog) is True
+
+
+class TestGCodeMetrics:
+    def test_cutting_vs_rapid_distance(self):
+        """Cutting and rapid distance sum to total."""
+        moves = [
+            GMove(target=np.array([0.0, 0.0, 0.0]), feedrate=0.0, raw="G0 X0"),
+            GMove(target=np.array([10.0, 0.0, 0.0]), feedrate=0.0, raw="G0 X10"),  # rapid
+            GMove(target=np.array([20.0, 0.0, 0.0]), feedrate=600.0, raw="G1 X20 F600"),  # cutting
+        ]
+        prog = GCodeProgram(moves=moves)
+
+        assert abs(prog.rapid_distance - 10.0) < 0.01
+        assert abs(prog.cutting_distance - 10.0) < 0.01
+        assert abs(prog.total_distance - 20.0) < 0.01
+
+    def test_time_split(self):
+        """Cutting time + rapid time = total duration."""
+        moves = [
+            GMove(target=np.array([0.0, 0.0, 0.0]), feedrate=0.0, raw="G0 X0"),
+            GMove(target=np.array([100.0, 0.0, 0.0]), feedrate=0.0, raw="G0 X100"),
+            GMove(target=np.array([200.0, 0.0, 0.0]), feedrate=600.0, raw="G1 X200 F600"),
+        ]
+        prog = GCodeProgram(moves=moves)
+
+        total = prog.duration_seconds()
+        parts = prog.cutting_time_seconds + prog.rapid_time_seconds
+        assert abs(total - parts) < 0.01
+
+
+class TestCombinedScore:
+    def test_perfect_score(self):
+        """Perfect carving with no collisions scores 100."""
+        score = {
+            'overcut_count': 0,
+            'undercut_count': 0,
+            'accuracy': 1.0,
+            'total_voxels': 1000,
+            'reference_material': 500,
+        }
+        moves = [
+            GMove(target=np.array([0.0, 0.0, 0.0]), feedrate=0.0, raw="G0"),
+            GMove(target=np.array([10.0, 0.0, 0.0]), feedrate=600.0, raw="G1 X10 F600"),
+        ]
+        prog = GCodeProgram(moves=moves)
+
+        result = compute_combined_score(score, prog, nogo_collisions=0)
+        assert result['all_pass'] is True
+        assert result['combined_score'] > 0
+
+    def test_overcut_fails(self):
+        """Any overcut → score 0."""
+        score = {
+            'overcut_count': 5,
+            'undercut_count': 0,
+            'accuracy': 0.99,
+            'total_voxels': 1000,
+            'reference_material': 500,
+        }
+        moves = [
+            GMove(target=np.array([0.0, 0.0, 0.0]), feedrate=0.0, raw="G0"),
+            GMove(target=np.array([10.0, 0.0, 0.0]), feedrate=600.0, raw="G1 X10 F600"),
+        ]
+        prog = GCodeProgram(moves=moves)
+
+        result = compute_combined_score(score, prog, nogo_collisions=0)
+        assert result['all_pass'] is False
+        assert result['combined_score'] == 0.0
+
+    def test_collision_tracked(self):
+        """Nogo collision is tracked but doesn't zero the score (for now)."""
+        score = {
+            'overcut_count': 0,
+            'undercut_count': 0,
+            'accuracy': 1.0,
+            'total_voxels': 1000,
+            'reference_material': 500,
+        }
+        moves = [
+            GMove(target=np.array([0.0, 0.0, 0.0]), feedrate=0.0, raw="G0"),
+            GMove(target=np.array([10.0, 0.0, 0.0]), feedrate=600.0, raw="G1 X10 F600"),
+        ]
+        prog = GCodeProgram(moves=moves)
+
+        result = compute_combined_score(score, prog, nogo_collisions=100)
+        assert result['collision_free'] is False
+        assert result['combined_score'] > 0  # collision doesn't gate score
+
+
+class TestNogoGeometry:
+    def test_holder_footprint_above_shaft(self):
+        """Holder footprint should be above shaft footprint."""
+        tool = BallNose(radius=2.0, flute_length=8.0)
+        assembly = ToolAssembly(tool, shaft_radius=3.0, shaft_length=20.0,
+                                holder_radius=15.0, holder_length=30.0)
+
+        shaft = assembly.shaft_footprint(1.0)
+        holder = assembly.holder_footprint(1.0)
+
+        assert len(shaft) > 0
+        assert len(holder) > 0
+        # Holder Z values should be above shaft Z values
+        assert holder[:, 2].min() > shaft[:, 2].max()
+
+    def test_nogo_combines_shaft_and_holder(self):
+        """Nogo footprint = shaft + holder."""
+        tool = BallNose(radius=2.0, flute_length=8.0)
+        assembly = ToolAssembly(tool, shaft_radius=3.0, shaft_length=20.0,
+                                holder_radius=15.0, holder_length=30.0)
+
+        shaft = assembly.shaft_footprint(1.0)
+        holder = assembly.holder_footprint(1.0)
+        nogo = assembly.nogo_footprint(1.0)
+
+        assert len(nogo) == len(shaft) + len(holder)
+
+    def test_holder_wider_than_shaft(self):
+        """Holder should have larger XY extent than shaft."""
+        tool = BallNose(radius=2.0, flute_length=8.0)
+        assembly = ToolAssembly(tool, shaft_radius=3.0, shaft_length=20.0,
+                                holder_radius=15.0, holder_length=30.0)
+
+        shaft = assembly.shaft_footprint(1.0)
+        holder = assembly.holder_footprint(1.0)
+
+        shaft_xy_max = max(shaft[:, 0].max(), shaft[:, 1].max())
+        holder_xy_max = max(holder[:, 0].max(), holder[:, 1].max())
+        assert holder_xy_max > shaft_xy_max

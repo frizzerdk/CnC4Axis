@@ -1,0 +1,18 @@
+=== Benchmark Results ===
+Shape: DNA helix
+Resolution: 1.0mm
+Stock: 35.0mm dia x 70.0mm cylinder
+Tool: 20deg V-bit (0.3mm tip)
+Angles: 4 ([0.0, 90.0, 180.0, 270.0])
+Stepover: 1.0mm
+
+G-code: 12147 moves, 11040 cutting
+
+Overcut:   1,487 voxels (1487.0 mm3)
+Undercut:  3,895 voxels (3895.0 mm3)
+Accuracy:  95.3%
+Penalty:   152,595
+Ref material:    3,774 voxels
+Carved material: 6,182 voxels
+
+Time: 15.1s

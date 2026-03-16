@@ -98,11 +98,51 @@ def main():
     elapsed = time.perf_counter() - t0
     score = result['score']
     program = result['program']
+    combined = result['combined']
 
     print(f"  G-code: {len(program.moves)} moves, "
           f"{program.cutting_moves} cutting")
-    print_score(score, label="Results")
-    print(f"\n  Time: {elapsed:.1f}s")
+    print_score(score, label="Results", combined=combined, program=program)
+    print(f"\n  Wall time: {elapsed:.1f}s")
+
+    # Save results text file
+    _pf = lambda v: "PASS" if v else "FAIL"
+    total_secs = program.duration_seconds()
+    mins, secs = divmod(int(total_secs), 60)
+    results_text = (
+        f"=== Benchmark Results ===\n"
+        f"Shape: {shape_name}\n"
+        f"Resolution: {args.res}mm\n"
+        f"Stock: {args.diameter}mm dia x {args.length}mm cylinder\n"
+        f"Tool: {tool_name}\n"
+        f"Angles: {len(angle_list)} ({angle_list})\n"
+        f"Stepover: {args.stepover}mm\n"
+        f"\n"
+        f"PASS/FAIL:\n"
+        f"  Collision-free:  {_pf(combined['collision_free'])}\n"
+        f"  Zero overcut:    {_pf(combined['overcut_free'])}\n"
+        f"  X-ordered:       {_pf(combined['x_ordered'])}\n"
+        f"\n"
+        f"G-code: {len(program.moves)} moves, {program.cutting_moves} cutting\n"
+        f"\n"
+        f"Carving:\n"
+        f"  Overcut:   {score['overcut_count']:,} voxels ({score['overcut_volume_mm3']:.1f} mm3)\n"
+        f"  Undercut:  {score['undercut_count']:,} voxels ({score['undercut_volume_mm3']:.1f} mm3)\n"
+        f"  Accuracy:  {score['accuracy']*100:.1f}%\n"
+        f"\n"
+        f"Motion:\n"
+        f"  Cutting distance:  {program.cutting_distance:,.1f} mm\n"
+        f"  Rapid distance:    {program.rapid_distance:,.1f} mm\n"
+        f"  Efficiency:        {combined['efficiency']*100:.1f}%\n"
+        f"  Estimated time:    {mins}m {secs:02d}s\n"
+        f"\n"
+        f"Combined score:  {combined['combined_score']:.1f} / 100\n"
+        f"\n"
+        f"Wall time: {elapsed:.1f}s\n"
+    )
+    with open(output_dir / 'results.txt', 'w') as f:
+        f.write(results_text)
+    print(f"  -> {output_dir / 'results.txt'}")
 
 
 if __name__ == '__main__':

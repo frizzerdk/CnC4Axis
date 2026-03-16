@@ -6,7 +6,7 @@ import numpy as np
 
 from cnc.voxel.grid import VoxelGrid
 from cnc.voxel.shapes import fill_cylinder
-from cnc.tool.geometry import ToolProfile
+from cnc.tool.geometry import ToolProfile, ToolAssembly
 from cnc.sim.engine import SimEngine
 from cnc.sim.player import GCodePlayer
 from cnc.surface.marching_cubes import extract_surface
@@ -14,7 +14,7 @@ from cnc.machine.config import SNAPMAKER_ARTISAN
 from cnc.machine.coordinates import workpiece_model_matrix
 from cnc.tool.visualize import footprint_to_mesh
 
-from benchmark.score import score_result
+from benchmark.score import score_result, compute_combined_score
 from benchmark.toolpath import generate_toolpath
 
 AX = SNAPMAKER_ARTISAN.axes
@@ -26,7 +26,8 @@ def run_benchmark(reference: VoxelGrid,
                   angles: list[float] | None = None,
                   stepover: float = 0.5,
                   feedrate: float = 600.0,
-                  output_dir: Path | None = None) -> dict:
+                  output_dir: Path | None = None,
+                  assembly: ToolAssembly | None = None) -> dict:
     """Run the full benchmark pipeline.
 
     1. Create stock cylinder (same grid dims as reference)
@@ -36,12 +37,17 @@ def run_benchmark(reference: VoxelGrid,
 
     Args:
         output_dir: If set, saves timelapse.gif, final.png, turntable.gif.
+        assembly: Tool assembly for nogo collision detection. If None, one is
+                  created with default dimensions.
 
     Returns:
-        Dict with 'score', 'program', 'carved_grid', 'reference_grid'.
+        Dict with 'score', 'combined', 'program', 'carved_grid', 'reference_grid'.
     """
     if angles is None:
         angles = [0, 90, 180, 270]
+
+    if assembly is None:
+        assembly = ToolAssembly(tool)
 
     stock = VoxelGrid(size_mm=tuple(reference.size_mm),
                       resolution=reference.resolution,
@@ -57,24 +63,146 @@ def run_benchmark(reference: VoxelGrid,
         feedrate=feedrate,
     )
 
-    engine = SimEngine(stock, tool)
+    engine = SimEngine(stock, tool, assembly=assembly)
     player = GCodePlayer(program, engine, speed_multiplier=1000.0)
 
     if output_dir:
         _simulate_with_render(stock, tool, player, program, stock_radius,
                               reference, output_dir)
     else:
-        while not player.finished:
-            player.step(1.0 / 30.0)
+        # Fast simulation: process moves directly, skip collision checks
+        _fast_simulate(stock, tool, program)
 
     result = score_result(stock, reference)
+    combined = compute_combined_score(result, program, engine.total_nogo_collisions)
 
     return {
         'score': result,
+        'combined': combined,
         'program': program,
         'carved_grid': stock,
         'reference_grid': reference,
+        'angles': angles,
     }
+
+
+def _fast_simulate(stock: VoxelGrid, tool: ToolProfile, program):
+    """Fast simulation: process G-code moves directly without interpolation.
+
+    Skips collision detection, per-step counting, and player overhead.
+    Just stamps/sweeps the tool footprint at each move position.
+    """
+    from cnc.machine.coordinates import machine_to_workpiece, rotate_footprint
+    from cnc.tool.sweep import apply_sweep, _subtract_footprint_direct
+
+    res = stock.resolution
+    fp_cache = {}
+
+    prev_pos = None
+    prev_angle = None
+
+    for move in program.moves:
+        a = move.a_angle if move.a_angle is not None else (prev_angle or 0.0)
+
+        if move.is_rapid:
+            prev_pos = move.target.copy()
+            prev_angle = a
+            continue
+
+        # Get rotated footprint (cached)
+        a_key = a % 360
+        if a_key not in fp_cache:
+            fp_cache[a_key] = rotate_footprint(
+                tool.get_footprint(res), a)
+
+        footprint = fp_cache[a_key]
+        wp = machine_to_workpiece(move.target, a)
+
+        if (prev_pos is not None and prev_angle is not None
+                and abs(prev_angle - a) < 0.01):
+            prev_wp = machine_to_workpiece(prev_pos, a)
+            dist = np.linalg.norm(wp - prev_wp)
+            if dist > res * 0.5:
+                apply_sweep(stock, footprint, prev_wp, wp)
+            else:
+                center_idx = stock.world_to_index(wp)[0]
+                _subtract_footprint_direct(stock, footprint, center_idx)
+        else:
+            center_idx = stock.world_to_index(wp)[0]
+            _subtract_footprint_direct(stock, footprint, center_idx)
+
+        prev_pos = move.target.copy()
+        prev_angle = a
+
+
+def _save_turntable_reverse(r, path, n_frames=36, duration_ms=80):
+    """Save turntable GIF spinning in the reverse direction."""
+    from PIL import Image
+    path = Path(path)
+    frames = []
+    original_azimuth = r.camera.azimuth
+    for i in range(n_frames):
+        r.camera.azimuth = original_azimuth - (360.0 * i / n_frames)
+        frame = r.render_frame()
+        frames.append(frame.convert('RGB'))
+    r.camera.azimuth = original_azimuth
+    frames[0].save(path, save_all=True, append_images=frames[1:],
+                   duration=duration_ms, loop=0)
+
+
+def _render_comparison(stock, reference, r, output_dir):
+    """Render color-coded comparison: green=correct, white=undercut, red=overcut."""
+    from benchmark.score import _working_region_mask
+
+    c = stock.data
+    ref = reference.data
+    work = _working_region_mask(reference)
+
+    # Green: correct material (carved=1, ref=1)
+    correct_grid = VoxelGrid(size_mm=tuple(stock.size_mm),
+                             resolution=stock.resolution,
+                             origin=stock.origin.copy())
+    correct_grid.data[(c == 1) & (ref == 1)] = 1
+
+    # White: undercut (carved=1, ref=0, in working region)
+    undercut_grid = VoxelGrid(size_mm=tuple(stock.size_mm),
+                              resolution=stock.resolution,
+                              origin=stock.origin.copy())
+    undercut_grid.data[(c == 1) & (ref == 0) & work] = 1
+
+    # Red: overcut (carved=0, ref=1)
+    overcut_grid = VoxelGrid(size_mm=tuple(stock.size_mm),
+                             resolution=stock.resolution,
+                             origin=stock.origin.copy())
+    overcut_grid.data[(c == 0) & (ref == 1)] = 1
+
+    # Hide existing meshes by moving them far off-screen
+    _hide_v = np.array([[9999, 9999, 9999]], dtype=np.float32)
+    _hide_f = np.array([[0, 0, 0]], dtype=np.int32)
+    _hide_n = np.array([[0, 0, 1]], dtype=np.float32)
+    r.mesh_renderer.update_mesh(_hide_v, _hide_f, _hide_n)
+    for renderer, params in r.overlay_renderers:
+        renderer.update_mesh(_hide_v, _hide_f, _hide_n)
+
+    # Add color-coded overlays
+    green_overlay = r.add_overlay(color=(0.2, 0.9, 0.2), alpha=1.0)
+    white_overlay = r.add_overlay(color=(0.9, 0.9, 0.9), alpha=0.4)
+    red_overlay = r.add_overlay(color=(1.0, 0.15, 0.1), alpha=0.5)
+
+    green_mesh = extract_surface(correct_grid)
+    if green_mesh:
+        green_overlay.update_mesh(*green_mesh)
+
+    undercut_mesh = extract_surface(undercut_grid)
+    if undercut_mesh:
+        white_overlay.update_mesh(*undercut_mesh)
+
+    overcut_mesh = extract_surface(overcut_grid)
+    if overcut_mesh:
+        red_overlay.update_mesh(*overcut_mesh)
+
+    r.save_screenshot(output_dir / "comparison.png")
+    print(f"  -> {output_dir / 'comparison.png'}")
 
 
 def _simulate_with_render(stock, tool, player, program, stock_radius,
@@ -98,10 +226,10 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
 
     r = OffscreenRenderer(800, 600)
 
-    # Camera setup
+    # Camera setup — higher elevation to see carved surface better
     r.camera.target = np.array([0.0, 0.0, 0.0])
     r.camera.distance = float(np.linalg.norm(stock.size_mm)) * 1.8
-    r.camera.elevation = 30
+    r.camera.elevation = 45
     r.camera.azimuth = 45
 
     # Chucks
@@ -161,7 +289,8 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
                 r.mesh_renderer.update_mesh(*result)
             update_tool()
             r.model_matrix = workpiece_model_matrix(player.a_angle)
-            r.camera.azimuth = 45 + player.progress * 60
+            # Reverse spin direction so camera follows the carving front
+            r.camera.azimuth = 45 - player.progress * 60
             frames.append(r.render_frame().convert('RGB'))
 
     # Drain any remaining
@@ -180,6 +309,9 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
     r.save_screenshot(output_dir / "final.png")
     print(f"  -> {output_dir / 'final.png'}")
 
+    # Color-coded comparison render
+    _render_comparison(stock, reference, r, output_dir)
+
     # Timelapse
     if frames:
         frames.extend([frames[-1]] * 15)
@@ -187,8 +319,9 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
                        append_images=frames[1:], duration=50, loop=0)
         print(f"  -> {output_dir / 'timelapse.gif'} ({len(frames)} frames)")
 
-    # Turntable of final result
-    r.save_turntable(output_dir / "turntable.gif", n_frames=36)
+    # Turntable of final result (reverse spin, higher angle)
+    r.camera.elevation = 45
+    _save_turntable_reverse(r, output_dir / "turntable.gif", n_frames=36)
     print(f"  -> {output_dir / 'turntable.gif'}")
 
     r.release()

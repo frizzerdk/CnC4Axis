@@ -1,7 +1,12 @@
-"""Heightmap-based toolpath generation with per-point Z profiling.
+"""Indexed 4-axis rotary toolpath — hybrid forbidden-zone approach.
 
-For each A-axis angle, computes a tool-compensated heightmap and generates
-contour-following passes where Z varies along X to match the reference surface.
+For cardinal angles (0, 90, 180, 270): uses fast 2D heightmap + grey
+dilation (exact, no rounding issues, O(grid_size * kernel_size)).
+
+For non-cardinal angles: uses 3D forbidden zone with padded footprint
+to compensate for voxel rounding.
+
+Both approaches are vectorized across all Y positions per X slice.
 """
 
 import numpy as np
@@ -16,160 +21,334 @@ from cnc.machine.config import SNAPMAKER_ARTISAN
 AX = SNAPMAKER_ARTISAN.axes
 
 
-def _trim_footprint(footprint: np.ndarray, max_z_voxels: int) -> np.ndarray:
-    """Trim a footprint to only include voxels up to max_z_voxels above center.
+def _compute_tool_kernel_2d(tool: ToolProfile, resolution: float) -> np.ndarray:
+    """Compute 2D tool height offset kernel for grey dilation.
 
-    The full flute extends far above the tip but most of it is irrelevant
-    for the safety check — only the lower portion near the cut matters.
+    kernel[dx, dy] = -min_dz(dx, dy) from the footprint.
+    safe_z = max over (dx, dy) of (heightmap[x+dx, y+dy] + kernel[dx, dy])
     """
-    mask = footprint[:, 2] <= max_z_voxels
-    return footprint[mask]
+    fp = tool.get_footprint(resolution)
+    if len(fp) == 0:
+        return np.zeros((1, 1))
+
+    dx_range = (fp[:, 0].min(), fp[:, 0].max())
+    dy_range = (fp[:, 1].min(), fp[:, 1].max())
+
+    kw = dx_range[1] - dx_range[0] + 1
+    kh = dy_range[1] - dy_range[0] + 1
+
+    min_dz = np.full((kw, kh), np.inf)
+    for i in range(len(fp)):
+        ix = fp[i, 0] - dx_range[0]
+        iy = fp[i, 1] - dy_range[0]
+        dz = fp[i, 2]
+        if dz < min_dz[ix, iy]:
+            min_dz[ix, iy] = dz
+
+    kernel = np.where(np.isfinite(min_dz), -min_dz, -np.inf)
+    return kernel
 
 
-def _find_safe_z_at_point(reference: VoxelGrid, rfp: np.ndarray,
-                          x_m: float, y_m: float, a_angle: float,
-                          z_top: float, z_bottom: float,
-                          z_step: float) -> float:
-    """Find the deepest safe Z at a single (X, Y) machine position.
+def _grey_dilate(heightmap: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Grey dilation: for each position, max of (heightmap + kernel) over kernel."""
+    kh, kw = kernel.shape
+    pad_x = kh // 2
+    pad_y = kw // 2
+    padded = np.pad(heightmap, ((pad_x, kh - 1 - pad_x), (pad_y, kw - 1 - pad_y)),
+                    mode='constant', constant_values=-np.inf)
 
-    Scans from top down, checking the rotated footprint against the reference.
-    Uses vectorized numpy for the footprint collision check.
+    result = np.full_like(heightmap, -np.inf)
+    for di in range(kh):
+        for dj in range(kw):
+            if kernel[di, dj] == -np.inf:
+                continue
+            shifted = padded[di:di + heightmap.shape[0], dj:dj + heightmap.shape[1]]
+            np.maximum(result, shifted + kernel[di, dj], out=result)
+    return result
+
+
+def _compute_cardinal_safe_z(reference: VoxelGrid, tool: ToolProfile,
+                              angle: float) -> np.ndarray:
+    """Fast 2D safe-Z for cardinal angles (0, 90, 180, 270).
+
+    Uses exact axis permutation + 2D grey dilation. No rounding errors.
+
+    Returns:
+        2D array [nx, ny_workpiece] of safe Z in WORKPIECE iz units.
+        -1 where unconstrained (tool can go all the way down).
     """
-    shape = np.array(reference.shape)
-    best_z = z_top
+    ref = reference.data > 0
+    shape = ref.shape  # (nx, ny, nz)
+    res = reference.resolution
 
-    for z_m in np.arange(z_top, z_bottom, -z_step):
-        wp = machine_to_workpiece(np.array([x_m, y_m, z_m]), a_angle)
-        center_idx = reference.world_to_index(wp)[0]
-        abs_idx = rfp + center_idx
+    kernel = _compute_tool_kernel_2d(tool, res)
 
-        # Vectorized bounds check
-        in_bounds = np.all((abs_idx >= 0) & (abs_idx < shape), axis=1)
-        valid = abs_idx[in_bounds]
+    # At each cardinal angle, the machine Z direction maps to a different
+    # workpiece axis. The heightmap is the max index along that axis.
+    angle_mod = angle % 360
 
-        if len(valid) > 0 and np.any(
-                reference.data[valid[:, 0], valid[:, 1], valid[:, 2]] == 1):
-            break
+    if angle_mod == 0:
+        # Machine Z = workpiece Z. heightmap = max iz per (ix, iy) column.
+        hmap = np.full((shape[0], shape[1]), -np.inf)
+        # Vectorized: for each Z level, update max where material exists
+        for iz in range(shape[2] - 1, -1, -1):
+            has_mat = ref[:, :, iz]
+            update = has_mat & (hmap == -np.inf)  # first (highest) hit
+            hmap[update] = float(iz)
+        return _grey_dilate(hmap, kernel)
 
-        best_z = z_m
+    elif angle_mod == 90:
+        # Machine Z = workpiece Y. heightmap = max iy per (ix, iz) column.
+        hmap = np.full((shape[0], shape[2]), -np.inf)
+        for iy in range(shape[1] - 1, -1, -1):
+            has_mat = ref[:, iy, :]
+            update = has_mat & (hmap == -np.inf)
+            hmap[update] = float(iy)
+        return _grey_dilate(hmap, kernel)
 
-    return best_z
+    elif angle_mod == 180:
+        # Machine Z = -workpiece Z. heightmap = -(min iz) per (ix, iy).
+        hmap = np.full((shape[0], shape[1]), -np.inf)
+        for iz in range(shape[2]):
+            has_mat = ref[:, :, iz]
+            update = has_mat & (hmap == -np.inf)
+            hmap[update] = float(-iz)
+        return _grey_dilate(hmap, kernel)
+
+    elif angle_mod == 270:
+        # Machine Z = -workpiece Y. heightmap = -(min iy) per (ix, iz).
+        hmap = np.full((shape[0], shape[2]), -np.inf)
+        for iy in range(shape[1]):
+            has_mat = ref[:, iy, :]
+            update = has_mat & (hmap == -np.inf)
+            hmap[update] = float(-iy)
+        return _grey_dilate(hmap, kernel)
+
+    raise ValueError(f"Not a cardinal angle: {angle}")
+
+
+def _cardinal_lookup_vec(dilated: np.ndarray, reference: VoxelGrid,
+                         angle: float, ix: int, y_arr: np.ndarray,
+                         stock_radius: float) -> np.ndarray:
+    """Vectorized lookup of safe machine Z for all Y positions."""
+    res = reference.resolution
+    origin = reference.origin
+    shape = reference.shape
+    angle_mod = angle % 360
+    n_y = len(y_arr)
+    unconstrained = -stock_radius - res
+    result = np.full(n_y, unconstrained)
+
+    if angle_mod == 0:
+        iy = ((y_arr - origin[1]) / res).astype(np.intp)
+        valid = (iy >= 0) & (iy < shape[1])
+        vals = np.where(valid, dilated[ix, np.clip(iy, 0, shape[1]-1)], -np.inf)
+        finite = np.isfinite(vals)
+        result[finite] = vals[finite] * res + origin[2]
+
+    elif angle_mod == 90:
+        iz_wp = ((-y_arr - origin[2]) / res).astype(np.intp)
+        valid = (iz_wp >= 0) & (iz_wp < shape[2])
+        vals = np.where(valid, dilated[ix, np.clip(iz_wp, 0, shape[2]-1)], -np.inf)
+        finite = np.isfinite(vals)
+        result[finite] = vals[finite] * res + origin[1]
+
+    elif angle_mod == 180:
+        iy = ((-y_arr - origin[1]) / res).astype(np.intp)
+        valid = (iy >= 0) & (iy < shape[1])
+        vals = np.where(valid, dilated[ix, np.clip(iy, 0, shape[1]-1)], -np.inf)
+        finite = np.isfinite(vals)
+        result[finite] = -(vals[finite] * res + origin[2])
+
+    elif angle_mod == 270:
+        iz_wp = ((y_arr - origin[2]) / res).astype(np.intp)
+        valid = (iz_wp >= 0) & (iz_wp < shape[2])
+        vals = np.where(valid, dilated[ix, np.clip(iz_wp, 0, shape[2]-1)], -np.inf)
+        finite = np.isfinite(vals)
+        result[finite] = -(vals[finite] * res + origin[1])
+
+    return result
+
+
+def _compute_3d_forbidden(reference: VoxelGrid, tool: ToolProfile,
+                           angle: float) -> np.ndarray:
+    """Compute 3D forbidden zone. Pads footprint only for non-cardinal angles."""
+    res = reference.resolution
+    base_fp = tool.get_footprint(res)
+    rfp = rotate_footprint(base_fp, angle)
+
+    is_cardinal = (angle % 90 == 0)
+    if not is_cardinal:
+        # Pad footprint by 1 voxel to compensate for rounding in rotate_footprint
+        padded = set(map(tuple, rfp.tolist()))
+        for dx in [-1, 0, 1]:
+            for dy in [-1, 0, 1]:
+                for dz in [-1, 0, 1]:
+                    for v in rfp:
+                        padded.add((v[0]+dx, v[1]+dy, v[2]+dz))
+        rfp = np.array(list(padded), dtype=np.int64)
+
+    ref = reference.data > 0
+    shape = ref.shape
+    forbidden = np.zeros(shape, dtype=bool)
+    for i in range(len(rfp)):
+        dx, dy, dz = -rfp[i]
+        sx = slice(max(0, -dx), min(shape[0], shape[0] - dx))
+        sy = slice(max(0, -dy), min(shape[1], shape[1] - dy))
+        sz = slice(max(0, -dz), min(shape[2], shape[2] - dz))
+        dx_s = slice(max(0, dx), min(shape[0], shape[0] + dx))
+        dy_s = slice(max(0, dy), min(shape[1], shape[1] + dy))
+        dz_s = slice(max(0, dz), min(shape[2], shape[2] + dz))
+        forbidden[dx_s, dy_s, dz_s] |= ref[sx, sy, sz]
+
+    return forbidden
 
 
 def generate_toolpath(reference: VoxelGrid, stock_radius: float,
                       tool: ToolProfile, angles: list[float] | None = None,
-                      stepover: float = 0.5, feedrate: float = 600.0) -> GCodeProgram:
-    """Generate a contour-following toolpath from a reference shape.
-
-    For each angle and Y row, computes the safe Z at each X position
-    and generates G1 moves that follow the surface contour. This allows
-    the tool to cut between helix strands instead of being limited to
-    the shallowest point along the row.
-
-    Args:
-        reference: Target shape in workpiece space.
-        stock_radius: Cylinder stock radius.
-        tool: Cutting tool profile.
-        angles: A-axis angles. Default [0, 90, 180, 270].
-        stepover: Y distance between rows (mm).
-        feedrate: Cutting feedrate (mm/min).
-    """
+                      stepover: float = 0.5, feedrate: float = 600.0,
+                      depth_step: float = 1.0,
+                      fixture_end: str = "max") -> GCodeProgram:
+    """Generate Y-Z scanline contour cuts — hybrid 2D/3D approach."""
     if angles is None:
-        angles = [0, 90, 180, 270]
+        angles = [0.0, 90.0, 180.0, 270.0]
 
-    safe_z = stock_radius + 5.0
+    safe_z_height = stock_radius + 5.0
     retract_z = stock_radius + 2.0
     res = reference.resolution
+    max_r = getattr(tool, 'max_radius', getattr(tool, 'radius', 2.0))
+    origin = reference.origin
+    shape = np.array(reference.shape)
 
-    # X positions from grid voxel centers, trimmed at edges
+    # Pre-compute safe-Z data for each angle
+    print(f"  Computing safe-Z data ({len(angles)} angles)...")
+    angle_data = {}  # angle -> ('cardinal', dilated) or ('3d', forbidden)
+    for angle in angles:
+        is_cardinal = (angle % 90 == 0)
+        # Use fast 2D heightmap only for very large grids (0.1mm resolution)
+        # where 3D dilation would be too slow. Otherwise use exact 3D.
+        grid_voxels = np.prod(reference.shape)
+        use_2d = is_cardinal and grid_voxels > 10_000_000
+
+        if use_2d:
+            dilated = _compute_cardinal_safe_z(reference, tool, angle)
+            angle_data[angle] = ('cardinal', dilated)
+            print(f"    Angle {angle}: 2D heightmap (fast)")
+        else:
+            forbidden = _compute_3d_forbidden(reference, tool, angle)
+            angle_data[angle] = ('3d', forbidden)
+            print(f"    Angle {angle}: 3D forbidden ({np.count_nonzero(forbidden):,})")
+    print(f"  Safe-Z data done. Generating G-code...")
+
+    # X positions along the rotary axis
     nx = reference.shape[AX.rotary]
-    all_x = np.arange(nx) * res + reference.origin[AX.rotary] + res / 2
-    margin = max(3, int(np.ceil(getattr(tool, 'flute_length', 8) / res)) + 1)
-    x_positions = all_x[margin:-margin]
+    all_x = np.arange(nx) * res + origin[AX.rotary] + res / 2
+    x_margin = max(2, int(np.ceil(max_r / res)) + 1)
+    x_positions = all_x[x_margin:-x_margin]
 
-    z_top = stock_radius + 1.0
-    z_bottom = -stock_radius + res
-    z_step = res
+    x_step_vox = max(1, int(round(stepover / res)))
+    x_positions = x_positions[::x_step_vox]
+
+    if fixture_end == "max":
+        x_positions = x_positions
+    else:
+        x_positions = x_positions[::-1]
+
+    y_range = stock_radius + max_r
+    y_machine_positions = np.arange(-y_range, y_range + res, res)
 
     lines = []
-    lines.append(f"; Contour toolpath — {len(angles)} angles, stepover={stepover}")
-    lines.append(f"G0 Z{safe_z}")
+    lines.append(f"; Indexed 4-axis Y-Z scanline toolpath")
+    lines.append(f"; {len(x_positions)} X slices, {len(angles)} angles")
+    lines.append(f"G0 Z{safe_z_height}")
     lines.append("M3 S12000")
     lines.append(f"F{feedrate}")
 
-    for angle in angles:
-        footprint = tool.get_footprint(res)
-        # Trim footprint: only check voxels near the tip.
-        # The flute extends far above but retracts clear it. We only need
-        # to check the cone/cutting zone, not the full shank.
-        tip_r = getattr(tool, 'tip_radius', getattr(tool, 'radius', 2.0))
-        max_r = getattr(tool, 'max_radius', getattr(tool, 'radius', 2.0))
-        # Check up to where the tool reaches its max radius + margin
-        if hasattr(tool, 'transition_z'):
-            check_mm = tool.transition_z + 2 * res
-        else:
-            check_mm = max_r + 2 * res
-        check_vox = int(np.ceil(check_mm / res))
-        trimmed = _trim_footprint(footprint, check_vox)
-        rfp = rotate_footprint(trimmed, angle)
+    forward_y = True
+    z_scan = np.arange(stock_radius, -stock_radius, -res)
 
-        lines.append(f"; --- A={angle} ---")
-        lines.append(f"G0 Z{safe_z}")
-        lines.append(f"G0 A{angle}")
+    for x_m in x_positions:
+        x_val = float(x_m)
+        ix = int((x_m - origin[0]) / res)
+        if ix < 0 or ix >= shape[0]:
+            continue
 
-        y_positions = np.arange(-stock_radius, stock_radius + stepover / 2,
-                                stepover)
-        forward = True
+        for angle in angles:
+            mode, data = angle_data[angle]
 
-        for y_m in y_positions:
-            # Compute safe Z at each X position along this row
-            x_list = x_positions if forward else x_positions[::-1]
+            y_order = y_machine_positions if forward_y else y_machine_positions[::-1]
+            n_y = len(y_order)
 
-            z_profile = np.array([
-                _find_safe_z_at_point(reference, rfp, float(x), y_m, angle,
-                                      z_top, z_bottom, z_step)
-                for x in x_list
-            ])
+            if mode == 'cardinal':
+                # Vectorized lookup from dilated heightmap
+                dilated = data
+                safe_zs = _cardinal_lookup_vec(
+                    dilated, reference, angle, ix,
+                    np.asarray(y_order), stock_radius)
+            else:
+                # 3D forbidden zone scan (vectorized across Y)
+                forbidden = data
+                safe_zs = np.full(n_y, retract_z)
+                still_searching = np.ones(n_y, dtype=bool)
+                y_arr = np.asarray(y_order)
 
-            # Add safety margin (1 voxel)
-            z_profile = z_profile + res
+                a_rad = np.radians(-angle)
+                cos_a, sin_a = np.cos(a_rad), np.sin(a_rad)
 
-            # Smooth: limit Z descent rate between consecutive points.
-            # The sweep interpolates diagonally — steep Z changes cause the
-            # tool to cut through material between checked positions.
-            max_drop = 1.5 * res  # max Z drop per X step
-            for i in range(1, len(z_profile)):
-                z_profile[i] = max(z_profile[i], z_profile[i-1] - max_drop)
-            for i in range(len(z_profile) - 2, -1, -1):
-                z_profile[i] = max(z_profile[i], z_profile[i+1] - max_drop)
+                for z_idx in range(len(z_scan)):
+                    if not np.any(still_searching):
+                        break
+                    z_m = z_scan[z_idx]
+                    wp_y = y_arr * cos_a - z_m * sin_a
+                    wp_z = y_arr * sin_a + z_m * cos_a
+                    iy = ((wp_y - origin[1]) / res).astype(np.intp)
+                    iz = ((wp_z - origin[2]) / res).astype(np.intp)
+                    in_bounds = ((iy >= 0) & (iy < shape[1]) &
+                                 (iz >= 0) & (iz < shape[2]) &
+                                 still_searching)
+                    check_idx = np.where(in_bounds)[0]
+                    if len(check_idx) > 0:
+                        is_forbidden = forbidden[ix, iy[check_idx], iz[check_idx]]
+                        still_searching[check_idx[is_forbidden]] = False
+                    safe_zs[still_searching] = z_m
 
-            # Clamp: don't go below stock, don't go above retract
-            z_profile = np.clip(z_profile, z_bottom, retract_z)
+            # Safety margin: 2*res for 2D heightmap (needs extra for discretization),
+            # 1*res for exact 3D forbidden zone
+            margin = 2 * res if mode == 'cardinal' else res
+            safe_zs = safe_zs + margin
+            safe_zs = np.clip(safe_zs, -stock_radius, retract_z)
 
-            # Skip row if tool never enters stock
-            if np.all(z_profile >= stock_radius):
+            cutting_mask = safe_zs < stock_radius
+            if not np.any(cutting_mask):
                 continue
 
-            # Generate move to start of row
+            cut_indices = np.where(cutting_mask)[0]
+            first_cut = cut_indices[0]
+            last_cut = cut_indices[-1]
+
+            y_start = float(y_order[first_cut])
             lines.append(f"G0 Z{retract_z}")
-            lines.append(f"G0 X{x_list[0]:.3f} Y{y_m:.3f}")
+            lines.append(f"G0 A{angle}")
+            lines.append(f"G0 X{x_val:.3f} Y{y_start:.3f}")
 
-            # Plunge to first cut Z
-            lines.append(f"G1 Z{z_profile[0]:.3f} F{feedrate/2}")
+            z_prev = retract_z
+            for i in range(first_cut, last_cut + 1):
+                y_i = float(y_order[i])
+                z_i = float(safe_zs[i])
 
-            # Follow the contour along X
-            for i in range(1, len(x_list)):
-                z = z_profile[i]
-                x = x_list[i]
-                lines.append(f"G1 X{x:.3f} Z{z:.3f} F{feedrate}")
+                z_safe = max(z_prev, z_i)
+                if z_safe > z_prev + 0.01:
+                    lines.append(f"G1 Z{z_safe:.3f} F{feedrate}")
+                lines.append(f"G1 Y{y_i:.3f} F{feedrate}")
+                if z_i < z_safe - 0.01:
+                    lines.append(f"G1 Z{z_i:.3f} F{feedrate}")
+                z_prev = z_i
 
-            # Retract
             lines.append(f"G0 Z{retract_z}")
-
-            forward = not forward
+            forward_y = not forward_y
 
     lines.append("M5")
-    lines.append(f"G0 Z{safe_z}")
+    lines.append(f"G0 Z{safe_z_height}")
     lines.append("G28")
 
-    return parse_gcode('\n'.join(lines), name="contour_toolpath")
+    return parse_gcode('\n'.join(lines), name="scanline_4axis_toolpath")
