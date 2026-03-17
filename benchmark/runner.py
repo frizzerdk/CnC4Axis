@@ -198,7 +198,7 @@ def _render_comparison(stock, reference, r, output_dir):
 
     # Add color-coded overlays
     green_overlay = r.add_overlay(color=(0.2, 0.9, 0.2), alpha=1.0)
-    white_overlay = r.add_overlay(color=(0.9, 0.9, 0.9), alpha=0.4)
+    white_overlay = r.add_overlay(color=(0.9, 0.9, 0.9), alpha=0.7)
     red_overlay = r.add_overlay(color=(1.0, 0.15, 0.1), alpha=0.5)
 
     green_mesh = extract_surface(correct_grid)
@@ -288,8 +288,10 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
     # Step through every move, capturing frames
     frames = []
     total_moves = len(program.moves)
-    # Capture every Nth move to keep frame count reasonable
-    frame_interval = max(1, total_moves // 400)
+    # Capture every Nth move to keep frame count reasonable.
+    # Cap at 100 frames max — marching cubes at high resolution is expensive.
+    max_frames = 100
+    frame_interval = max(1, total_moves // max_frames)
 
     for target_move in range(total_moves):
         while player.move_index <= target_move and not player.finished:
@@ -309,7 +311,7 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
     while not player.finished:
         player.step(1.0 / 30.0)
 
-    # Final frame (no tool)
+    # Final frame (no tool) — plain carved mesh
     result = extract_surface(stock)
     if result:
         r.mesh_renderer.update_mesh(*result)
@@ -321,7 +323,7 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
     r.save_screenshot(output_dir / "final.png")
     print(f"  -> {output_dir / 'final.png'}")
 
-    # Color-coded comparison render
+    # Color-coded comparison: replace the main mesh with green/white/red overlays
     _render_comparison(stock, reference, r, output_dir)
 
     # Timelapse
@@ -331,7 +333,7 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
                        append_images=frames[1:], duration=50, loop=0)
         print(f"  -> {output_dir / 'timelapse.gif'} ({len(frames)} frames)")
 
-    # Turntable of final result (reverse spin, higher angle)
+    # Turntable of color-coded comparison (not plain mesh)
     r.camera.elevation = 45
     _save_turntable_reverse(r, output_dir / "turntable.gif", n_frames=36)
     print(f"  -> {output_dir / 'turntable.gif'}")
