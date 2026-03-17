@@ -135,6 +135,8 @@ def main():
         f"  Rapid distance:    {program.rapid_distance:,.1f} mm\n"
         f"  Efficiency:        {combined['efficiency']*100:.1f}%\n"
         f"  Estimated time:    {mins}m {secs:02d}s\n"
+        f"  MRR:               {combined.get('mrr_raw', 0):.2f} mm3/s"
+        f" (target: {combined.get('target_mrr', 0):.2f})\n"
         f"\n"
         f"Combined score:  {combined['combined_score']:.1f} / 100\n"
         f"\n"

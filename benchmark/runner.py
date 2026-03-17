@@ -53,6 +53,7 @@ def run_benchmark(reference: VoxelGrid,
                       resolution=reference.resolution,
                       origin=reference.origin.copy())
     fill_cylinder(stock, axis=AX.rotary, radius=stock_radius)
+    initial_stock_voxels = stock.count_material()
 
     program = generate_toolpath(
         reference=reference,
@@ -82,7 +83,10 @@ def run_benchmark(reference: VoxelGrid,
                               stock_radius, reference, output_dir)
 
     result = score_result(stock, reference)
-    combined = compute_combined_score(result, program, engine.total_nogo_collisions)
+    combined = compute_combined_score(
+        result, program, engine.total_nogo_collisions,
+        stock_voxels=initial_stock_voxels,
+        voxel_volume=reference.resolution ** 3)
 
     return {
         'score': result,

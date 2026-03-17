@@ -124,28 +124,38 @@ def check_x_progression(program: GCodeProgram, tolerance_mm: float = 5.0) -> boo
 
 def compute_combined_score(score: dict, program: GCodeProgram,
                            nogo_collisions: int,
-                           weights: dict | None = None) -> dict:
+                           weights: dict | None = None,
+                           stock_voxels: int = 0,
+                           voxel_volume: float = 1.0,
+                           target_mrr: float | None = None) -> dict:
     """Compute a combined weighted score from all metrics.
 
     Hard pass/fail (any fail = score 0):
-        collision_free — nogo geometry never touched material
         overcut_free — zero overcut
         x_ordered — X slices processed in order
 
     Scored metrics (weighted sum, higher = better):
-        accuracy (0-1) — fraction of voxels matching reference (weight: 50)
-        efficiency (0-1) — cutting_distance / total_distance (weight: 10)
-        speed (0-1) — reference_time / actual_time clamped to 1.0 (weight: 10)
+        accuracy (0-1) — fraction of voxels matching reference (weight: 40)
         material_removed (0-1) — fraction of removable material removed (weight: 30)
+        mrr (0-1) — material removal rate vs target (weight: 20)
+        efficiency (0-1) — cutting_distance / total_distance (weight: 10)
+
+    MRR (material removal rate):
+        volume_removed_mm3 / total_time_seconds, normalized to [0, 1] by
+        dividing by target_mrr. Clamped to 1.0 — no extra credit for
+        exceeding the target (too aggressive = hard on the tool).
+
+        Default target_mrr: computed from removable volume assuming a
+        reasonable 2-hour machining time for this stock size.
 
     Returns dict with pass/fail flags, individual metrics, and combined score.
     """
     if weights is None:
         weights = {
-            'accuracy': 50,
-            'efficiency': 10,
-            'speed': 10,
+            'accuracy': 40,
             'material_removed': 30,
+            'mrr': 20,
+            'efficiency': 10,
         }
 
     # Pass/fail checks
@@ -153,21 +163,15 @@ def compute_combined_score(score: dict, program: GCodeProgram,
     overcut_free = score['overcut_count'] == 0
     x_ordered = check_x_progression(program)
 
-    # Individual metrics
+    # --- Individual metrics ---
+
     accuracy = score['accuracy']
 
     cutting_dist = program.cutting_distance
     total_dist = cutting_dist + program.rapid_distance
     efficiency = cutting_dist / total_dist if total_dist > 0 else 0.0
 
-    actual_time = program.duration_seconds()
-    # Reference time: just the cutting time (ideal = no rapids needed)
-    ref_time = program.cutting_time_seconds
-    speed = min(1.0, ref_time / actual_time) if actual_time > 0 else 1.0
-
-    # Material removed fraction: how much removable material was actually removed
-    # removable = stock voxels that are air in reference (within working region)
-    # removed = removable - undercut
+    # Material removed fraction
     ref_material = score['reference_material']
     total_in_work = score['total_voxels']
     removable = total_in_work - ref_material if total_in_work > ref_material else 0
@@ -177,10 +181,29 @@ def compute_combined_score(score: dict, program: GCodeProgram,
     else:
         material_removed = 1.0
 
+    # MRR: material removal rate (mm³/s)
+    # Volume removed = initial stock - remaining carved material.
+    # stock_voxels should be the initial stock count (before carving).
+    carved_voxels = score.get('carved_material', 0)
+    actual_removed_voxels = max(0, stock_voxels - carved_voxels)
+    actual_removed_vol = actual_removed_voxels * voxel_volume
+    actual_time = program.duration_seconds()
+    mrr_raw = actual_removed_vol / actual_time if actual_time > 0 else 0.0
+
+    # Auto-compute target MRR if not provided:
+    # removable volume / 40 minutes — a reasonable target for a hobbyist CNC.
+    # Programs faster than 40 min cap at 1.0, slower ones score proportionally.
+    if target_mrr is None:
+        # Use stock - reference as the actual volume to remove
+        actual_removable_vol = max(0, stock_voxels - ref_material) * voxel_volume
+        target_mrr = actual_removable_vol / (40.0 * 60.0) if actual_removable_vol > 0 else 1.0
+
+    mrr_score = min(1.0, mrr_raw / target_mrr) if target_mrr > 0 else 0.0
+
     metrics = {
         'accuracy': accuracy,
         'efficiency': efficiency,
-        'speed': speed,
+        'mrr': mrr_score,
         'material_removed': material_removed,
     }
 
@@ -199,6 +222,8 @@ def compute_combined_score(score: dict, program: GCodeProgram,
         'all_pass': all_pass,
         'nogo_collisions': nogo_collisions,
         **metrics,
+        'mrr_raw': mrr_raw,
+        'target_mrr': target_mrr,
         'combined_score': combined,
         'weights': weights,
     }
@@ -237,5 +262,8 @@ def print_score(score: dict, label: str = "",
         print(f"    Estimated time:    {mins}m {secs:02d}s")
 
     if combined:
+        if 'mrr_raw' in combined:
+            print(f"    MRR:               {combined['mrr_raw']:.2f} mm3/s "
+                  f"(target: {combined['target_mrr']:.2f}, score: {combined['mrr']*100:.0f}%)")
         print()
         print(f"  Combined score:  {combined['combined_score']:.1f} / 100")

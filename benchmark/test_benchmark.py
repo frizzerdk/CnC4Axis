@@ -268,7 +268,7 @@ class TestGCodeMetrics:
 
 class TestCombinedScore:
     def test_perfect_score(self):
-        """Perfect carving with no collisions scores 100."""
+        """Perfect carving with no collisions scores high."""
         score = {
             'overcut_count': 0,
             'undercut_count': 0,
@@ -282,9 +282,12 @@ class TestCombinedScore:
         ]
         prog = GCodeProgram(moves=moves)
 
-        result = compute_combined_score(score, prog, nogo_collisions=0)
+        result = compute_combined_score(score, prog, nogo_collisions=0,
+                                         stock_voxels=1000, voxel_volume=1.0)
         assert result['all_pass'] is True
         assert result['combined_score'] > 0
+        assert 'mrr' in result
+        assert 'mrr_raw' in result
 
     def test_overcut_fails(self):
         """Any overcut → score 0."""
@@ -301,7 +304,8 @@ class TestCombinedScore:
         ]
         prog = GCodeProgram(moves=moves)
 
-        result = compute_combined_score(score, prog, nogo_collisions=0)
+        result = compute_combined_score(score, prog, nogo_collisions=0,
+                                         stock_voxels=1000, voxel_volume=1.0)
         assert result['all_pass'] is False
         assert result['combined_score'] == 0.0
 
@@ -320,9 +324,10 @@ class TestCombinedScore:
         ]
         prog = GCodeProgram(moves=moves)
 
-        result = compute_combined_score(score, prog, nogo_collisions=100)
+        result = compute_combined_score(score, prog, nogo_collisions=100,
+                                         stock_voxels=1000, voxel_volume=1.0)
         assert result['collision_free'] is False
-        assert result['combined_score'] > 0  # collision doesn't gate score
+        assert result['combined_score'] > 0
 
 
 class TestNogoGeometry:
