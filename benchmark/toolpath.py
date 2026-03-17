@@ -161,18 +161,28 @@ def _compute_3d_forbidden(reference: VoxelGrid, tool: ToolProfile,
                         padded.add((v[0]+dx, v[1]+dy, v[2]+dz))
         rfp = np.array(list(padded), dtype=np.int64)
 
+    # FFT-based dilation: O(N log N) instead of O(N * K).
+    # Makes 0.1mm resolution feasible (~4s vs hours).
+    from scipy.signal import fftconvolve
+
     ref = reference.data > 0
     shape = ref.shape
-    forbidden = np.zeros(shape, dtype=bool)
-    for i in range(len(rfp)):
-        dx, dy, dz = -rfp[i]
-        sx = slice(max(0, -dx), min(shape[0], shape[0] - dx))
-        sy = slice(max(0, -dy), min(shape[1], shape[1] - dy))
-        sz = slice(max(0, -dz), min(shape[2], shape[2] - dz))
-        dx_s = slice(max(0, dx), min(shape[0], shape[0] + dx))
-        dy_s = slice(max(0, dy), min(shape[1], shape[1] + dy))
-        dz_s = slice(max(0, dz), min(shape[2], shape[2] + dz))
-        forbidden[dx_s, dy_s, dz_s] |= ref[sx, sy, sz]
+
+    # Build convolution kernel from reflected footprint offsets.
+    # forbidden[n] = True if exists f in rfp such that ref[n + f] == True
+    # = (ref ★ kernel_at_{-f}) > 0.5
+    neg_rfp = -rfp
+    mins = neg_rfp.min(axis=0)
+    maxs = neg_rfp.max(axis=0)
+    kernel_shape = tuple(int(maxs[i] - mins[i] + 1) for i in range(3))
+    kernel = np.zeros(kernel_shape, dtype=np.float32)
+    local = neg_rfp - mins
+    kernel[local[:, 0], local[:, 1], local[:, 2]] = 1.0
+
+    conv = fftconvolve(ref.astype(np.float32), kernel, mode='full')
+    origin = -mins
+    crop = tuple(slice(int(origin[i]), int(origin[i]) + shape[i]) for i in range(3))
+    forbidden = conv[crop] > 0.5
 
     return forbidden
 
@@ -411,18 +421,10 @@ def generate_toolpath(reference: VoxelGrid, stock_radius: float,
     print(f"  Computing safe-Z data ({len(angles)} angles)...")
     angle_data = {}
     for angle in angles:
-        is_cardinal = (angle % 90 == 0)
-        grid_voxels = np.prod(reference.shape)
-        use_2d = is_cardinal and grid_voxels > 10_000_000
-
-        if use_2d:
-            dilated = _compute_cardinal_safe_z(reference, tool, angle)
-            angle_data[angle] = ('cardinal', dilated)
-            print(f"    Angle {angle}: 2D heightmap (fast)")
-        else:
-            forbidden = _compute_3d_forbidden(reference, tool, angle)
-            angle_data[angle] = ('3d', forbidden)
-            print(f"    Angle {angle}: 3D forbidden ({np.count_nonzero(forbidden):,})")
+        # Always use exact 3D forbidden zone (FFT dilation is fast at all resolutions)
+        forbidden = _compute_3d_forbidden(reference, tool, angle)
+        angle_data[angle] = ('3d', forbidden)
+        print(f"    Angle {angle}: 3D forbidden ({np.count_nonzero(forbidden):,})")
     print(f"  Safe-Z data done. Generating G-code...")
 
     # X positions
@@ -484,43 +486,36 @@ def generate_toolpath(reference: VoxelGrid, stock_radius: float,
             if ix < 0 or ix >= shape[0]:
                 continue
 
-            mode, data = angle_data[angle]
+            _, forbidden = angle_data[angle]
 
             y_order = y_machine_positions if forward_y else y_machine_positions[::-1]
             y_arr = np.asarray(y_order)
             n_y = len(y_order)
 
-            # Compute safe-Z profile
-            if mode == 'cardinal':
-                dilated = data
-                safe_zs = _cardinal_lookup_vec(
-                    dilated, reference, angle, ix, y_arr, stock_radius)
-            else:
-                forbidden = data
-                safe_zs = np.full(n_y, retract_z)
-                still_searching = np.ones(n_y, dtype=bool)
-                a_rad = np.radians(-angle)
-                cos_a, sin_a = np.cos(a_rad), np.sin(a_rad)
-                for z_idx in range(len(z_scan)):
-                    if not np.any(still_searching):
-                        break
-                    z_m = z_scan[z_idx]
-                    wp_y = y_arr * cos_a - z_m * sin_a
-                    wp_z = y_arr * sin_a + z_m * cos_a
-                    iy = ((wp_y - origin[1]) / res).astype(np.intp)
-                    iz = ((wp_z - origin[2]) / res).astype(np.intp)
-                    in_bounds = ((iy >= 0) & (iy < shape[1]) &
-                                 (iz >= 0) & (iz < shape[2]) &
-                                 still_searching)
-                    check_idx = np.where(in_bounds)[0]
-                    if len(check_idx) > 0:
-                        is_forbidden = forbidden[ix, iy[check_idx], iz[check_idx]]
-                        still_searching[check_idx[is_forbidden]] = False
-                    safe_zs[still_searching] = z_m
+            # Compute safe-Z profile from 3D forbidden zone
+            safe_zs = np.full(n_y, retract_z)
+            still_searching = np.ones(n_y, dtype=bool)
+            a_rad = np.radians(-angle)
+            cos_a, sin_a = np.cos(a_rad), np.sin(a_rad)
+            for z_idx in range(len(z_scan)):
+                if not np.any(still_searching):
+                    break
+                z_m = z_scan[z_idx]
+                wp_y = y_arr * cos_a - z_m * sin_a
+                wp_z = y_arr * sin_a + z_m * cos_a
+                iy = ((wp_y - origin[1]) / res).astype(np.intp)
+                iz = ((wp_z - origin[2]) / res).astype(np.intp)
+                in_bounds = ((iy >= 0) & (iy < shape[1]) &
+                             (iz >= 0) & (iz < shape[2]) &
+                             still_searching)
+                check_idx = np.where(in_bounds)[0]
+                if len(check_idx) > 0:
+                    is_forbidden = forbidden[ix, iy[check_idx], iz[check_idx]]
+                    still_searching[check_idx[is_forbidden]] = False
+                safe_zs[still_searching] = z_m
 
-            # Apply safety margin
-            margin = 2 * res if mode == 'cardinal' else res
-            safe_zs = safe_zs + margin
+            # Safety margin
+            safe_zs = safe_zs + res
             safe_zs = np.clip(safe_zs, -stock_radius, retract_z)
 
             # Stock surface: use actual stock heightmap if available,

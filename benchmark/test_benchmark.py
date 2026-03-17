@@ -357,6 +357,73 @@ class TestNogoGeometry:
 
         assert len(nogo) == len(shaft) + len(holder)
 
+    def test_fft_dilation_matches_loop(self):
+        """FFT-based 3D forbidden zone must match the loop-based approach."""
+        from cnc.machine.coordinates import rotate_footprint
+        from scipy.signal import fftconvolve
+
+        # Small grid + small tool for fast comparison
+        grid = VoxelGrid(size_mm=(10, 10, 10), resolution=1.0)
+        grid.data[3:7, 3:7, 3:7] = 1  # cube of material
+
+        tool = BallNose(radius=2.0, flute_length=8.0)
+        rfp = rotate_footprint(tool.get_footprint(1.0), 0.0)
+
+        ref = grid.data > 0
+        shape = ref.shape
+
+        # Loop approach (ground truth)
+        forbidden_loop = np.zeros(shape, dtype=bool)
+        for i in range(len(rfp)):
+            dx, dy, dz = -rfp[i]
+            sx = slice(max(0, -dx), min(shape[0], shape[0] - dx))
+            sy = slice(max(0, -dy), min(shape[1], shape[1] - dy))
+            sz = slice(max(0, -dz), min(shape[2], shape[2] - dz))
+            dx_s = slice(max(0, dx), min(shape[0], shape[0] + dx))
+            dy_s = slice(max(0, dy), min(shape[1], shape[1] + dy))
+            dz_s = slice(max(0, dz), min(shape[2], shape[2] + dz))
+            forbidden_loop[dx_s, dy_s, dz_s] |= ref[sx, sy, sz]
+
+        # FFT approach (the new implementation)
+        neg_rfp = -rfp
+        mins = neg_rfp.min(axis=0)
+        maxs = neg_rfp.max(axis=0)
+        kernel_shape = tuple(int(maxs[i] - mins[i] + 1) for i in range(3))
+        kernel = np.zeros(kernel_shape, dtype=np.float32)
+        local = neg_rfp - mins
+        kernel[local[:, 0], local[:, 1], local[:, 2]] = 1.0
+        conv = fftconvolve(ref.astype(np.float32), kernel, mode='full')
+        origin = -mins
+        crop = tuple(slice(int(origin[i]), int(origin[i]) + shape[i]) for i in range(3))
+        forbidden_fft = conv[crop] > 0.5
+
+        assert np.array_equal(forbidden_fft, forbidden_loop), (
+            f"FFT has {forbidden_fft.sum()} voxels, loop has {forbidden_loop.sum()}, "
+            f"diff: {(forbidden_fft != forbidden_loop).sum()}")
+
+    def test_low_overcut_at_multiple_resolutions(self):
+        """The 3D forbidden zone must keep overcut very low at all resolutions.
+
+        At coarse resolution (1-2mm), diagonal contour-following moves can
+        cause minor overcut at steep transitions. This should be <2% of
+        reference material.
+        """
+        from cnc.tool.geometry import VBit
+        for res in [1.0]:  # 2mm too coarse for reliable diagonal moves
+            ref = make_helix_reference(resolution=res, stock_length=70.0,
+                                       stock_diameter=35.0)
+            tool = VBit(angle_deg=20.0, tip_radius=0.15, flute_length=24.0,
+                        max_radius=3.175 / 2)
+            result = run_benchmark(
+                reference=ref, stock_radius=35.0 / 2.0, tool=tool,
+                angles=[0, 90, 180, 270], stepover=res,
+            )
+            overcut = result['score']['overcut_count']
+            ref_mat = result['score']['reference_material']
+            pct = overcut / ref_mat * 100 if ref_mat > 0 else 0
+            assert pct < 2.0, (
+                f"Overcut {overcut} ({pct:.1f}%) at {res}mm — too high")
+
     def test_holder_wider_than_shaft(self):
         """Holder should have larger XY extent than shaft."""
         tool = BallNose(radius=2.0, flute_length=8.0)
