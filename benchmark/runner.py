@@ -285,25 +285,44 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
     r.save_screenshot(output_dir / "01_initial.png")
     print(f"  -> {output_dir / '01_initial.png'}")
 
-    # Step through every move, capturing frames
+    # Step through every move, capturing frames.
+    # Uses incremental marching cubes: only re-extracts blocks the tool touched.
+    from cnc.surface.incremental_mc import IncrementalMC
+    from cnc.machine.coordinates import machine_to_workpiece as mc_m2w
+
+    imc = IncrementalMC(stock)
+    imc_mesh = imc.extract_full()
+    if imc_mesh:
+        r.mesh_renderer.update_mesh(*imc_mesh)
+
+    fp_for_dirty = tool.get_footprint(stock.resolution)
     frames = []
     total_moves = len(program.moves)
-    # Capture every Nth move to keep frame count reasonable.
-    # Cap at 100 frames max — marching cubes at high resolution is expensive.
     max_frames = 100
     frame_interval = max(1, total_moves // max_frames)
+
+    pending_dirty = set()
 
     for target_move in range(total_moves):
         while player.move_index <= target_move and not player.finished:
             player.step(1.0 / 60.0)
 
+        # Track dirty blocks from cutting moves
+        move = program.moves[target_move]
+        if not move.is_rapid:
+            a = move.a_angle if move.a_angle is not None else 0.0
+            wp = mc_m2w(move.target, a)
+            cidx = stock.world_to_index(wp)[0]
+            pending_dirty |= imc.dirty_blocks_for_region(cidx, fp_for_dirty)
+
         if target_move % frame_interval == 0 or player.finished:
-            result = extract_surface(stock)
-            if result:
-                r.mesh_renderer.update_mesh(*result)
+            if pending_dirty:
+                imc_mesh = imc.update_blocks(pending_dirty)
+                if imc_mesh:
+                    r.mesh_renderer.update_mesh(*imc_mesh)
+                pending_dirty = set()
             update_tool()
             r.model_matrix = workpiece_model_matrix(player.a_angle)
-            # Reverse spin direction so camera follows the carving front
             r.camera.azimuth = 45 - player.progress * 60
             frames.append(r.render_frame().convert('RGB'))
 
