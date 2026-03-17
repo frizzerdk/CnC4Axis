@@ -71,7 +71,7 @@ def load_reference(stl_path: str | Path,
 
 
 def make_helix_reference(resolution: float = 1.0,
-                         stock_length: float = 70.0,
+                         stock_length: float = 35.0,
                          stock_diameter: float = 35.0) -> VoxelGrid:
     """Create a DNA helix reference shape (no STL needed).
 
@@ -90,7 +90,7 @@ def make_helix_reference(resolution: float = 1.0,
                    helix_radius=stock_radius * 0.55,   # 9.6mm from axis
                    strand_radius=stock_radius * 0.12,   # 2.1mm strand thickness
                    rung_radius=stock_radius * 0.08,     # 1.4mm rung thickness
-                   pitch=stock_length / 1.5,            # 47mm per turn (~1.5 turns)
+                   pitch=stock_length / 0.75,           # ~47mm per turn (~0.75 turns)
                    rungs_per_turn=3,                    # fewer rungs = more gaps
                    axis=AX.rotary)
     return grid

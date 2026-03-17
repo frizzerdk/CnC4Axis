@@ -316,15 +316,16 @@ def _emit_scanline_segments(lines, y_order, safe_zs, stock_zs,
         # For first segment positioning, use retract_z for safety
         approach_z = retract_z if seg_idx == 0 else local_retract
 
-        # Rapid to segment start
+        # Rapid to segment start — position AND plunge are rapids (G0)
+        # to avoid cutting through stock during approach
+        z_first = float(safe_zs[seg_start])
         lines.append(f"G0 Z{approach_z:.3f}")
         lines.append(f"G0 X{x_val:.3f} Y{y_start:.3f}")
+        lines.append(f"G0 Z{z_first:.3f}")  # rapid plunge to first cut depth
 
         # Cut the segment: use diagonal moves for gentle slopes,
         # split into lift/lateral/plunge for steep Z transitions.
-        # Diagonal is safe when the Z change between adjacent Y positions
-        # is small enough that the sweep stays above the safe-Z contour.
-        z_prev = approach_z
+        z_prev = z_first
         z_threshold = res * 3  # max Z change for diagonal move
         for i in range(seg_start, seg_end + 1):
             y_i = float(y_order[i])

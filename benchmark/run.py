@@ -31,7 +31,7 @@ def main():
                         help="Y stepover between rows (mm)")
     parser.add_argument("--diameter", type=float, default=35.0,
                         help="Stock diameter (mm)")
-    parser.add_argument("--length", type=float, default=70.0,
+    parser.add_argument("--length", type=float, default=35.0,
                         help="Stock length (mm)")
     parser.add_argument("--tool", choices=["vbit", "ballnose"], default="vbit")
     parser.add_argument("--output", type=str, default=None,
