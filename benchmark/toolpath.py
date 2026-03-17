@@ -401,11 +401,19 @@ def generate_toolpath(reference: VoxelGrid, stock_radius: float,
                       stepover: float = 0.5, feedrate: float = 600.0,
                       depth_step: float = 1.0,
                       fixture_end: str = "max",
-                      stock: VoxelGrid | None = None) -> GCodeProgram:
+                      stock: VoxelGrid | None = None,
+                      y_step: float | None = None,
+                      z_step: float | None = None) -> GCodeProgram:
     """Generate material-aware Y-Z scanline contour cuts.
 
-    If stock is provided, uses it to skip cutting where material has
-    already been removed (interleaved simulation).
+    Args:
+        stepover: X step between slices (mm).
+        y_step: Y step between scanline positions (mm). Defaults to
+                max(resolution, 0.5) — coarser than grid for speed.
+        z_step: Z scan resolution for safe-Z computation (mm). Defaults to
+                max(resolution, 0.5). The forbidden zone is on the full grid;
+                this only controls how finely we scan Z to find safe depth.
+        stock: If provided, used for material-aware scanline skipping.
     """
     if angles is None:
         angles = [0.0, 90.0, 180.0, 270.0]
@@ -416,6 +424,12 @@ def generate_toolpath(reference: VoxelGrid, stock_radius: float,
     max_r = getattr(tool, 'max_radius', getattr(tool, 'radius', 2.0))
     origin = reference.origin
     shape = np.array(reference.shape)
+
+    # Toolpath step sizes — independent of grid resolution
+    if y_step is None:
+        y_step = max(res, 0.5)
+    if z_step is None:
+        z_step = max(res, 0.5)
 
     # Pre-compute safe-Z data for each angle
     print(f"  Computing safe-Z data ({len(angles)} angles)...")
@@ -437,9 +451,9 @@ def generate_toolpath(reference: VoxelGrid, stock_radius: float,
     if fixture_end != "max":
         x_positions = x_positions[::-1]
 
-    # Y positions in machine space
+    # Y positions in machine space (uses y_step, not grid resolution)
     y_range = stock_radius + max_r
-    y_machine_positions = np.arange(-y_range, y_range + res, res)
+    y_machine_positions = np.arange(-y_range, y_range + y_step, y_step)
     n_ym = len(y_machine_positions)
 
     # Stock surface heightmap: tracks the current stock Z at each (Y, angle)
@@ -448,14 +462,18 @@ def generate_toolpath(reference: VoxelGrid, stock_radius: float,
                                  for y in y_machine_positions])
 
     lines = []
+    forward_y = True
+    z_scan = np.arange(stock_radius, -stock_radius, -z_step)
+
+    print(f"  Toolpath: {len(x_positions)} X, {len(y_machine_positions)} Y, "
+          f"{len(z_scan)} Z (steps: x={stepover} y={y_step} z={z_step}mm)")
+
     lines.append(f"; Indexed 4-axis Y-Z scanline toolpath (material-aware)")
-    lines.append(f"; {len(x_positions)} X slices, {len(angles)} angles")
+    lines.append(f"; {len(x_positions)} X slices, {len(angles)} angles, "
+                 f"{len(y_machine_positions)} Y, {len(z_scan)} Z")
     lines.append(f"G0 Z{safe_z_height}")
     lines.append("M3 S12000")
     lines.append(f"F{feedrate}")
-
-    forward_y = True
-    z_scan = np.arange(stock_radius, -stock_radius, -res)
     total_skipped = 0
     total_cut = 0
 
