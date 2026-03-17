@@ -280,12 +280,15 @@ def _stock_heightmap_profile(stock_hmap, angle, ix, y_arr,
 
 # --- G-code generation helpers ---
 
-def _emit_scanline_segments(lines, y_order, safe_zs, stock_zs,
-                             x_val, angle, feedrate, retract_z, stock_radius, res):
-    """Generate G-code for scanline, splitting into segments with material.
+def _emit_scanline(lines, y_order, safe_zs, stock_zs,
+                    x_val, angle, feedrate, retract_z, stock_radius, res,
+                    is_first_scanline: bool = True):
+    """Generate G-code for one scanline.
 
-    Uses local retract: between segments, only retract to just above the
-    stock surface in the gap, not all the way to retract_z.
+    Args:
+        is_first_scanline: If True, does full retract+approach. If False,
+            just steps X at current Z (assumes zig-zag continuity from
+            previous scanline at the same Y end).
 
     Returns number of cutting moves generated.
     """
@@ -296,61 +299,51 @@ def _emit_scanline_segments(lines, y_order, safe_zs, stock_zs,
     if not np.any(needs_cut):
         return 0
 
-    # Single segment spanning the full cutting range (no internal segmenting).
-    # Material-aware skipping only works at the whole-scanline level — if
-    # there's ANY material in the scanline, cut the full contour.
     cut_indices = np.where(needs_cut)[0]
     if len(cut_indices) == 0:
         return 0
-    segments = [(cut_indices[0], cut_indices[-1])]
 
-    clearance = 2.0  # mm above stock surface for local retract
-    n_cuts = 0
+    seg_start = cut_indices[0]
+    seg_end = cut_indices[-1]
+    y_start = float(y_order[seg_start])
+    z_first = float(safe_zs[seg_start])
 
-    for seg_idx, (seg_start, seg_end) in enumerate(segments):
-        y_start = float(y_order[seg_start])
-
-        # Local retract height: max of safe_zs in this segment + clearance
-        local_retract = float(np.max(safe_zs[seg_start:seg_end+1])) + clearance
-        local_retract = min(local_retract, retract_z)
-        # For first segment positioning, use retract_z for safety
-        approach_z = retract_z if seg_idx == 0 else local_retract
-
-        # Rapid to segment start — position AND plunge are rapids (G0)
-        # to avoid cutting through stock during approach
-        z_first = float(safe_zs[seg_start])
-        lines.append(f"G0 Z{approach_z:.3f}")
+    if is_first_scanline:
+        # Full approach: retract, position, plunge
+        lines.append(f"G0 Z{retract_z:.3f}")
         lines.append(f"G0 X{x_val:.3f} Y{y_start:.3f}")
-        lines.append(f"G0 Z{z_first:.3f}")  # rapid plunge to first cut depth
+        lines.append(f"G0 Z{z_first:.3f}")
+    else:
+        # Continuous X stepping: small lift, step X, plunge.
+        # Clearance of 1mm is enough since X step is tiny (0.15mm).
+        transition_z = z_first + 1.0
+        lines.append(f"G0 Z{transition_z:.3f}")
+        lines.append(f"G0 X{x_val:.3f} Y{y_start:.3f}")
+        lines.append(f"G0 Z{z_first:.3f}")
 
-        # Cut the segment: use diagonal moves for gentle slopes,
-        # split into lift/lateral/plunge for steep Z transitions.
-        z_prev = z_first
-        z_threshold = res * 3  # max Z change for diagonal move
-        for i in range(seg_start, seg_end + 1):
-            y_i = float(y_order[i])
-            z_i = float(safe_zs[i])
-            dz = abs(z_i - z_prev)
+    # Cut the segment
+    z_prev = z_first
+    z_threshold = res * 3
+    n_cuts = 0
+    for i in range(seg_start, seg_end + 1):
+        y_i = float(y_order[i])
+        z_i = float(safe_zs[i])
+        dz = abs(z_i - z_prev)
 
-            if dz < z_threshold:
-                # Gentle slope: direct diagonal move
-                lines.append(f"G1 Y{y_i:.3f} Z{z_i:.3f} F{feedrate}")
-            else:
-                # Steep transition: lift → lateral → plunge
-                z_safe = max(z_prev, z_i)
-                if z_safe > z_prev + 0.01:
-                    lines.append(f"G1 Z{z_safe:.3f} F{feedrate}")
-                lines.append(f"G1 Y{y_i:.3f} F{feedrate}")
-                if z_i < z_safe - 0.01:
-                    lines.append(f"G1 Z{z_i:.3f} F{feedrate}")
+        if dz < z_threshold:
+            lines.append(f"G1 Y{y_i:.3f} Z{z_i:.3f} F{feedrate}")
+        else:
+            z_safe = max(z_prev, z_i)
+            if z_safe > z_prev + 0.01:
+                lines.append(f"G1 Z{z_safe:.3f} F{feedrate}")
+            lines.append(f"G1 Y{y_i:.3f} F{feedrate}")
+            if z_i < z_safe - 0.01:
+                lines.append(f"G1 Z{z_i:.3f} F{feedrate}")
 
-            z_prev = z_i
-            n_cuts += 1
+        z_prev = z_i
+        n_cuts += 1
 
-        # Retract: local height if more segments follow, global at end
-        end_retract = local_retract if seg_idx < len(segments) - 1 else retract_z
-        lines.append(f"G0 Z{end_retract:.3f}")
-
+    # Don't retract at end — let the next scanline handle its own approach
     return n_cuts
 
 
@@ -493,6 +486,8 @@ def generate_toolpath(reference: VoxelGrid, stock_radius: float,
         lines.append(f"G0 Z{retract_z}")
         lines.append(f"G0 A{angle}")
 
+        first_in_angle = True
+
         # Compute stock heightmap for skip-air optimization.
         if stock_sim is not None:
             stock_hmap = _compute_stock_heightmap(stock_sim, angle, origin, res, shape)
@@ -556,17 +551,22 @@ def generate_toolpath(reference: VoxelGrid, stock_radius: float,
                 local_clear = retract_z
             local_clear = min(local_clear, retract_z)
 
-            # Generate segmented scanline
-            n = _emit_scanline_segments(
+            # Generate scanline (minimal retract for consecutive X slices)
+            n = _emit_scanline(
                 lines, y_order, safe_zs, stock_zs,
-                x_val, angle, feedrate, local_clear, stock_radius, res)
+                x_val, angle, feedrate, local_clear, stock_radius, res,
+                is_first_scanline=first_in_angle)
 
             if n > 0:
                 total_cut += n
+                first_in_angle = False
             else:
                 total_skipped += 1
 
             forward_y = not forward_y
+
+        # Retract before angle change
+        lines.append(f"G0 Z{retract_z}")
 
         # After completing all X slices for this angle, simulate the
         # NEW moves on the stock so the next angle sees the carved state.
