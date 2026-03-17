@@ -64,7 +64,11 @@ def run_benchmark(reference: VoxelGrid,
     player = GCodePlayer(program, engine, speed_multiplier=1000.0)
 
     # Always use fast simulation for accurate material removal
+    import time as _time
+    print(f"  Simulating {len(program.moves):,} moves...")
+    _t0 = _time.perf_counter()
     _fast_simulate(stock, tool, program)
+    print(f"  Simulation done ({_time.perf_counter()-_t0:.1f}s)")
 
     if output_dir:
         # Re-simulate with player on a fresh stock for render only
@@ -101,13 +105,19 @@ def _fast_simulate(stock: VoxelGrid, tool: ToolProfile, program):
     from cnc.machine.coordinates import machine_to_workpiece, rotate_footprint
     from cnc.tool.sweep import apply_sweep, _subtract_footprint_direct
 
+    import time as _time
     res = stock.resolution
     fp_cache = {}
+    n_moves = len(program.moves)
+    report_interval = max(1, n_moves // 10)  # report every 10%
 
     prev_pos = None
     prev_angle = None
 
-    for move in program.moves:
+    for move_idx, move in enumerate(program.moves):
+        if move_idx > 0 and move_idx % report_interval == 0:
+            print(f"    {move_idx*100//n_moves}%...", end=" ", flush=True)
+
         a = move.a_angle if move.a_angle is not None else (prev_angle or 0.0)
 
         if move.is_rapid:
@@ -297,7 +307,10 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
 
     pending_dirty = set()
 
+    render_report = max(1, total_moves // 5)
     for target_move in range(total_moves):
+        if target_move > 0 and target_move % render_report == 0:
+            print(f"    Render {target_move*100//total_moves}%...", flush=True)
         while player.move_index <= target_move and not player.finished:
             player.step(1.0 / 60.0)
 
