@@ -23,7 +23,6 @@ AX = SNAPMAKER_ARTISAN.axes
 def run_benchmark(reference: VoxelGrid,
                   stock_radius: float,
                   tool: ToolProfile,
-                  angles: list[float] | None = None,
                   stepover: float = 0.5,
                   feedrate: float = 600.0,
                   output_dir: Path | None = None,
@@ -31,7 +30,7 @@ def run_benchmark(reference: VoxelGrid,
     """Run the full benchmark pipeline.
 
     1. Create stock cylinder (same grid dims as reference)
-    2. Generate toolpath from reference
+    2. Generate toolpath from reference (algorithm decides its own angles/strategy)
     3. Simulate the toolpath (with optional animation output)
     4. Score the result
 
@@ -43,9 +42,6 @@ def run_benchmark(reference: VoxelGrid,
     Returns:
         Dict with 'score', 'combined', 'program', 'carved_grid', 'reference_grid'.
     """
-    if angles is None:
-        angles = [0, 90, 180, 270]
-
     if assembly is None:
         assembly = ToolAssembly(tool)
 
@@ -59,7 +55,6 @@ def run_benchmark(reference: VoxelGrid,
         reference=reference,
         stock_radius=stock_radius,
         tool=tool,
-        angles=angles,
         stepover=stepover,
         feedrate=feedrate,
         stock=stock,
@@ -94,7 +89,6 @@ def run_benchmark(reference: VoxelGrid,
         'program': program,
         'carved_grid': stock,
         'reference_grid': reference,
-        'angles': angles,
     }
 
 

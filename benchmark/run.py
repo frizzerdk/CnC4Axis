@@ -25,8 +25,6 @@ def main():
                         help="Path to STL file (default: built-in helix)")
     parser.add_argument("--res", type=float, default=1.0,
                         help="Voxel resolution in mm")
-    parser.add_argument("--angles", type=int, default=4,
-                        help="Number of indexed angles (default 4)")
     parser.add_argument("--stepover", type=float, default=0.5,
                         help="Y stepover between rows (mm)")
     parser.add_argument("--diameter", type=float, default=35.0,
@@ -39,7 +37,6 @@ def main():
     args = parser.parse_args()
 
     stock_radius = args.diameter / 2.0
-    angle_list = [i * 360.0 / args.angles for i in range(args.angles)]
 
     # Tool
     if args.tool == "vbit":
@@ -66,7 +63,6 @@ def main():
     print(f"  Reference: {reference.count_material():,} voxels")
     print(f"  Stock: {args.diameter}mm dia x {args.length}mm cylinder")
     print(f"  Tool: {tool_name}")
-    print(f"  Angles: {angle_list}")
     print(f"  Resolution: {args.res}mm, stepover: {args.stepover}mm")
     print()
 
@@ -79,7 +75,7 @@ def main():
         from datetime import datetime
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         tool_tag = args.tool
-        output_dir = Path(f"benchmark/output/{ts}_{tool_tag}_{args.angles}ang_{args.res}mm")
+        output_dir = Path(f"benchmark/output/{ts}_{tool_tag}_{args.res}mm")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"  Output: {output_dir}")
@@ -90,7 +86,6 @@ def main():
         reference=reference,
         stock_radius=stock_radius,
         tool=tool,
-        angles=angle_list,
         stepover=args.stepover,
         output_dir=output_dir,
     )
@@ -115,7 +110,6 @@ def main():
         f"Resolution: {args.res}mm\n"
         f"Stock: {args.diameter}mm dia x {args.length}mm cylinder\n"
         f"Tool: {tool_name}\n"
-        f"Angles: {len(angle_list)} ({angle_list})\n"
         f"Stepover: {args.stepover}mm\n"
         f"\n"
         f"PASS/FAIL:\n"

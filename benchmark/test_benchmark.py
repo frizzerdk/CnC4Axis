@@ -132,7 +132,7 @@ class TestToolpath:
             reference=ref,
             stock_radius=35.0 / 2.0,
             tool=tool,
-            angles=[0, 90, 180, 270],
+
             stepover=2.0,
         )
 
@@ -152,7 +152,7 @@ class TestToolpath:
             reference=ref,
             stock_radius=35.0 / 2.0,
             tool=tool,
-            angles=[0, 90, 180, 270],
+
             stepover=2.0,
         )
 
@@ -173,7 +173,7 @@ class TestToolpath:
             reference=ref,
             stock_radius=35.0 / 2.0,
             tool=tool,
-            angles=[0, 90, 180, 270],
+
             stepover=2.0,
         )
 
@@ -194,7 +194,7 @@ class TestToolpath:
             reference=ref,
             stock_radius=35.0 / 2.0,
             tool=tool,
-            angles=[0, 90, 180, 270],
+
             stepover=2.0,
         )
 
@@ -416,7 +416,7 @@ class TestNogoGeometry:
                         max_radius=3.175 / 2)
             result = run_benchmark(
                 reference=ref, stock_radius=35.0 / 2.0, tool=tool,
-                angles=[0, 90, 180, 270], stepover=res,
+                stepover=res,
             )
             overcut = result['score']['overcut_count']
             ref_mat = result['score']['reference_material']
