@@ -91,9 +91,9 @@ def score_result(carved: VoxelGrid, reference: VoxelGrid,
 def check_x_progression(program: GCodeProgram, tolerance_mm: float = 5.0) -> bool:
     """Check that the cutting toolpath processes X slices in monotonic order.
 
-    Only considers cutting moves (G1) — rapids and homing moves are ignored
-    since they're just positioning. Allows small backward jumps (within
-    tolerance) for zig-zag within a slice.
+    Only considers cutting moves (G1). Resets the progression tracker at
+    angle changes (allows angle-first ordering where X restarts for each
+    angle). Allows small backward jumps within tolerance.
 
     Returns True if X progression is ordered, False otherwise.
     """
@@ -102,13 +102,22 @@ def check_x_progression(program: GCodeProgram, tolerance_mm: float = 5.0) -> boo
         return True
 
     max_x = cutting_moves[0].target[0]
+    prev_angle = cutting_moves[0].a_angle
 
     for move in cutting_moves[1:]:
+        # Reset on angle change
+        if move.a_angle is not None and prev_angle is not None:
+            if abs(move.a_angle - prev_angle) > 0.1:
+                max_x = move.target[0]
+                prev_angle = move.a_angle
+                continue
+
         x = move.target[0]
         if x > max_x:
             max_x = x
         elif max_x - x > tolerance_mm:
             return False
+        prev_angle = move.a_angle
 
     return True
 

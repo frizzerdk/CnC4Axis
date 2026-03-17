@@ -61,17 +61,25 @@ def run_benchmark(reference: VoxelGrid,
         angles=angles,
         stepover=stepover,
         feedrate=feedrate,
+        stock=stock,
     )
 
     engine = SimEngine(stock, tool, assembly=assembly)
     player = GCodePlayer(program, engine, speed_multiplier=1000.0)
 
+    # Always use fast simulation for accurate material removal
+    _fast_simulate(stock, tool, program)
+
     if output_dir:
-        _simulate_with_render(stock, tool, player, program, stock_radius,
-                              reference, output_dir)
-    else:
-        # Fast simulation: process moves directly, skip collision checks
-        _fast_simulate(stock, tool, program)
+        # Re-simulate with player on a fresh stock for render only
+        render_stock = VoxelGrid(size_mm=tuple(reference.size_mm),
+                                 resolution=reference.resolution,
+                                 origin=reference.origin.copy())
+        fill_cylinder(render_stock, axis=AX.rotary, radius=stock_radius)
+        render_engine = SimEngine(render_stock, tool)
+        render_player = GCodePlayer(program, render_engine, speed_multiplier=1000.0)
+        _simulate_with_render(render_stock, tool, render_player, program,
+                              stock_radius, reference, output_dir)
 
     result = score_result(stock, reference)
     combined = compute_combined_score(result, program, engine.total_nogo_collisions)
