@@ -102,62 +102,131 @@ class VBit(ToolProfile):
         return np.array(offsets, dtype=np.int64) if offsets else np.zeros((0, 3), dtype=np.int64)
 
 
-class ToolAssembly:
-    """Complete tool: cutter + shaft + holder for collision detection."""
+class Tool:
+    """Complete CNC tool: cutter geometry + attachment stages + spindle plane.
 
-    def __init__(self, cutter: ToolProfile, shaft_radius: float = 3.0,
-                 shaft_length: float = 20.0, holder_radius: float = 15.0,
-                 holder_length: float = 30.0):
+    This is the single object used across toolpath planning, simulation,
+    collision detection, and visualization.
+
+    Three collision zones from tip upward:
+    - Cutter (ToolProfile): active cutting geometry, removes material on G1
+    - Stage 1: cylinder just above flute (collet/nut area)
+    - Stage 2: wider cylinder above stage 1
+    - Spindle plane: infinite plane at flute_length + stage1 + stage2
+    """
+
+    def __init__(self, cutter: ToolProfile,
+                 stage1_radius: float | None = None,
+                 stage1_length: float = 3.0,
+                 stage2_radius: float = 3.0,
+                 stage2_length: float = 3.0,
+                 # Legacy ToolAssembly kwargs (mapped to stage1/stage2)
+                 shaft_radius: float | None = None,
+                 shaft_length: float | None = None,
+                 holder_radius: float | None = None,
+                 holder_length: float | None = None):
         self.cutter = cutter
-        self.shaft_radius = shaft_radius
-        self.shaft_length = shaft_length
-        self.holder_radius = holder_radius
-        self.holder_length = holder_length
+        # Map legacy kwargs if provided
+        if shaft_radius is not None:
+            stage1_radius = shaft_radius
+        if shaft_length is not None:
+            stage1_length = shaft_length
+        if holder_radius is not None:
+            stage2_radius = holder_radius
+        if holder_length is not None:
+            stage2_length = holder_length
+        self.stage1_radius = stage1_radius if stage1_radius is not None else self.cutter.radius
+        self.stage1_length = stage1_length
+        self.stage2_radius = stage2_radius
+        self.stage2_length = stage2_length
 
-    def cutting_footprint(self, resolution: float) -> np.ndarray:
+    @property
+    def radius(self):
+        """Max cutting radius (delegates to cutter)."""
+        return self.cutter.radius
+
+    @property
+    def flute_length(self):
+        """Flute length (delegates to cutter)."""
+        return self.cutter.flute_length
+
+    @property
+    def spindle_clearance_z(self) -> float:
+        """Distance from tip to spindle plane (mm)."""
+        return self.flute_length + self.stage1_length + self.stage2_length
+
+    def get_footprint(self, resolution: float) -> np.ndarray:
+        """Get cutter footprint (delegates to cutter)."""
         return self.cutter.get_footprint(resolution)
 
-    def shaft_footprint(self, resolution: float) -> np.ndarray:
-        """Shaft cylinder starting above the cutter."""
-        r = self.shaft_radius
-        r_vox = int(np.ceil(r / resolution))
-        cutter_top = int(np.ceil(self.cutter.flute_length / resolution))
-        h_vox = int(np.ceil(self.shaft_length / resolution))
+    def cutting_footprint(self, resolution: float) -> np.ndarray:
+        """Cutter voxel offsets."""
+        return self.cutter.get_footprint(resolution)
 
-        offsets = []
-        for ix in range(-r_vox, r_vox + 1):
-            for iy in range(-r_vox, r_vox + 1):
-                if (ix * resolution)**2 + (iy * resolution)**2 > r**2:
-                    continue
-                for iz in range(cutter_top + 1, cutter_top + h_vox + 1):
-                    offsets.append([ix, iy, iz])
+    def stage1_footprint(self, resolution: float) -> np.ndarray:
+        """Stage 1 cylinder above the flute."""
+        return self._cylinder_footprint(
+            resolution, self.stage1_radius,
+            self.flute_length, self.stage1_length)
 
-        return np.array(offsets, dtype=np.int64) if offsets else np.zeros((0, 3), dtype=np.int64)
-
-    def holder_footprint(self, resolution: float) -> np.ndarray:
-        """Holder cylinder starting above the shaft."""
-        r = self.holder_radius
-        r_vox = int(np.ceil(r / resolution))
-        cutter_top = int(np.ceil(self.cutter.flute_length / resolution))
-        shaft_top = cutter_top + int(np.ceil(self.shaft_length / resolution))
-        h_vox = int(np.ceil(self.holder_length / resolution))
-
-        offsets = []
-        for ix in range(-r_vox, r_vox + 1):
-            for iy in range(-r_vox, r_vox + 1):
-                if (ix * resolution)**2 + (iy * resolution)**2 > r**2:
-                    continue
-                for iz in range(shaft_top + 1, shaft_top + h_vox + 1):
-                    offsets.append([ix, iy, iz])
-
-        return np.array(offsets, dtype=np.int64) if offsets else np.zeros((0, 3), dtype=np.int64)
+    def stage2_footprint(self, resolution: float) -> np.ndarray:
+        """Stage 2 cylinder above stage 1."""
+        return self._cylinder_footprint(
+            resolution, self.stage2_radius,
+            self.flute_length + self.stage1_length, self.stage2_length)
 
     def nogo_footprint(self, resolution: float) -> np.ndarray:
-        """Combined shaft + holder footprint (everything above the cutter)."""
-        shaft = self.shaft_footprint(resolution)
-        holder = self.holder_footprint(resolution)
-        if len(shaft) == 0:
-            return holder
-        if len(holder) == 0:
-            return shaft
-        return np.vstack([shaft, holder])
+        """Combined stage1 + stage2 footprint (everything above the cutter)."""
+        s1 = self.stage1_footprint(resolution)
+        s2 = self.stage2_footprint(resolution)
+        if len(s1) == 0:
+            return s2
+        if len(s2) == 0:
+            return s1
+        return np.vstack([s1, s2])
+
+    # Legacy aliases for backward compatibility with ToolAssembly API
+    def shaft_footprint(self, resolution: float) -> np.ndarray:
+        """Legacy alias: shaft → stage1."""
+        return self.stage1_footprint(resolution)
+
+    def holder_footprint(self, resolution: float) -> np.ndarray:
+        """Legacy alias: holder → stage2."""
+        return self.stage2_footprint(resolution)
+
+    @property
+    def shaft_radius(self):
+        return self.stage1_radius
+
+    @property
+    def shaft_length(self):
+        return self.stage1_length
+
+    @property
+    def holder_radius(self):
+        return self.stage2_radius
+
+    @property
+    def holder_length(self):
+        return self.stage2_length
+
+    def _cylinder_footprint(self, resolution: float, radius: float,
+                            z_start_mm: float, length_mm: float) -> np.ndarray:
+        """Generic cylinder footprint starting at z_start_mm above tip."""
+        r_vox = int(np.ceil(radius / resolution))
+        z_start = int(np.ceil(z_start_mm / resolution))
+        h_vox = int(np.ceil(length_mm / resolution))
+
+        offsets = []
+        for ix in range(-r_vox, r_vox + 1):
+            for iy in range(-r_vox, r_vox + 1):
+                if (ix * resolution)**2 + (iy * resolution)**2 > radius**2:
+                    continue
+                for iz in range(z_start + 1, z_start + h_vox + 1):
+                    offsets.append([ix, iy, iz])
+
+        return np.array(offsets, dtype=np.int64) if offsets else np.zeros((0, 3), dtype=np.int64)
+
+
+# Legacy alias for backward compatibility
+ToolAssembly = Tool

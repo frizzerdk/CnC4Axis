@@ -3,7 +3,7 @@
 import numpy as np
 
 from cnc.voxel.grid import VoxelGrid
-from cnc.tool.geometry import ToolAssembly
+from cnc.tool.geometry import Tool
 
 
 def _check_footprint_collision(grid: VoxelGrid, offsets: np.ndarray,
@@ -41,30 +41,42 @@ def check_collision_footprint(grid: VoxelGrid, footprint: np.ndarray,
     }
 
 
-def check_collision(grid: VoxelGrid, assembly: ToolAssembly,
+def check_spindle_clearance(machine_z: float, clearance_z: float,
+                             stock_radius: float) -> bool:
+    """Check if the spindle plane clears the stock surface.
+
+    The spindle plane is at machine_z + clearance_z above the work surface.
+    The stock surface at the tool's Y position is at most stock_radius.
+    Returns True if collision (plane below stock surface).
+    """
+    return (machine_z + clearance_z) < stock_radius
+
+
+def check_collision(grid: VoxelGrid, tool: Tool,
                     position: np.ndarray) -> dict:
-    """Check if the tool shaft or holder collides with material.
+    """Check if the tool stage1 or stage2 collides with material.
 
     Args:
         grid: The voxel grid.
-        assembly: The full tool assembly.
+        tool: The full tool (with stages).
         position: Tool tip position in world coords (3,).
 
     Returns:
-        Dict with 'shaft_collision', 'collision_count', and 'nogo_collision_count'.
+        Dict with 'stage1_collision', 'collision_count', and 'nogo_collision_count'.
     """
     position = np.asarray(position, dtype=np.float64)
     center_idx = grid.world_to_index(position)[0]
 
-    shaft_count = _check_footprint_collision(
-        grid, assembly.shaft_footprint(grid.resolution), center_idx)
-    holder_count = _check_footprint_collision(
-        grid, assembly.holder_footprint(grid.resolution), center_idx)
+    stage1_count = _check_footprint_collision(
+        grid, tool.stage1_footprint(grid.resolution), center_idx)
+    stage2_count = _check_footprint_collision(
+        grid, tool.stage2_footprint(grid.resolution), center_idx)
 
-    nogo_count = shaft_count + holder_count
+    nogo_count = stage1_count + stage2_count
 
     return {
-        'shaft_collision': shaft_count > 0,
-        'collision_count': shaft_count,
+        'stage1_collision': stage1_count > 0,
+        'shaft_collision': stage1_count > 0,  # legacy alias
+        'collision_count': stage1_count,
         'nogo_collision_count': nogo_count,
     }

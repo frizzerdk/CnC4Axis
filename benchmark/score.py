@@ -6,20 +6,17 @@ from cnc.gcode.types import GCodeProgram
 from cnc.voxel.grid import VoxelGrid
 
 
-def _working_region_mask(reference: VoxelGrid) -> np.ndarray:
+def _working_region_mask(reference: VoxelGrid, tool_radius: float = 2.0) -> np.ndarray:
     """Compute a mask of the working region — X slices that contain reference material.
 
-    Only voxels within the reference's active X range are scored.
-    Material outside this range (chuck stubs, uncarved ends) is ignored
-    for undercut purposes, but overcut outside is still penalized.
+    All X slices with reference material are included since the tool
+    can reach all positions (no X margin restriction).
     """
     from cnc.machine.config import SNAPMAKER_ARTISAN
     ax = SNAPMAKER_ARTISAN.axes.rotary
     r = reference.data
 
-    # Find which X slices have any reference material
     has_material = np.any(r, axis=tuple(i for i in range(3) if i != ax))
-    # Build 3D mask: True for all voxels in X slices that have reference material
     mask = np.zeros_like(r, dtype=bool)
     slicing = [slice(None)] * 3
     for ix in range(r.shape[ax]):
@@ -30,7 +27,8 @@ def _working_region_mask(reference: VoxelGrid) -> np.ndarray:
 
 
 def score_result(carved: VoxelGrid, reference: VoxelGrid,
-                 overcut_weight: float = 100.0) -> dict:
+                 overcut_weight: float = 100.0,
+                 tool_radius: float = 2.0) -> dict:
     """Score how well a carved result matches a reference shape.
 
     Only scores within the working region (X slices where reference has material).
@@ -55,7 +53,7 @@ def score_result(carved: VoxelGrid, reference: VoxelGrid,
 
     c = carved.data
     r = reference.data
-    work = _working_region_mask(reference)
+    work = _working_region_mask(reference, tool_radius=tool_radius)
 
     # Overcut: always counted everywhere (removing reference material is always bad)
     overcut_mask = (c == 0) & (r == 1)
@@ -69,17 +67,21 @@ def score_result(carved: VoxelGrid, reference: VoxelGrid,
     correct_in_work = int(np.count_nonzero((c == r) & work))
     total_in_work = int(np.count_nonzero(work))
 
-    voxel_vol = carved.resolution ** 3
+    carved_material = int(np.count_nonzero(c))
     ref_material = int(np.count_nonzero(r))
+
+    voxel_vol = carved.resolution ** 3
 
     return {
         'overcut_count': overcut_count,
         'undercut_count': undercut_count,
         'correct_count': correct_in_work,
         'total_voxels': total_in_work,
+        'carved_material': carved_material,
         'overcut_volume_mm3': overcut_count * voxel_vol,
         'undercut_volume_mm3': undercut_count * voxel_vol,
         'penalty': undercut_count + overcut_count * overcut_weight,
+        # accuracy: computed in compute_combined_score using stock_voxels
         'accuracy': correct_in_work / total_in_work if total_in_work > 0 else 0.0,
         'overcut_fraction': overcut_count / ref_material if ref_material > 0 else 0.0,
         'undercut_fraction': undercut_count / ref_material if ref_material > 0 else 0.0,
@@ -152,10 +154,10 @@ def compute_combined_score(score: dict, program: GCodeProgram,
     """
     if weights is None:
         weights = {
-            'accuracy': 40,
-            'material_removed': 30,
-            'mrr': 20,
-            'efficiency': 10,
+            'accuracy': 70,
+            'material_removed': 15,
+            'mrr': 10,
+            'efficiency': 5,
         }
 
     # Pass/fail checks
@@ -165,16 +167,27 @@ def compute_combined_score(score: dict, program: GCodeProgram,
 
     # --- Individual metrics ---
 
-    accuracy = score['accuracy']
+    # Stock-based accuracy: fraction of initial stock voxels correctly handled.
+    # errors = overcut + undercut; accuracy = 1 - errors / stock_voxels
+    # This avoids inflation from air voxels while not being overly harsh.
+    errors = score['overcut_count'] + score['undercut_count']
+    if stock_voxels > 0:
+        accuracy = max(0.0, 1.0 - errors / stock_voxels)
+    else:
+        accuracy = score['accuracy']  # fallback to grid-based
 
     cutting_dist = program.cutting_distance
     total_dist = cutting_dist + program.rapid_distance
     efficiency = cutting_dist / total_dist if total_dist > 0 else 0.0
 
-    # Material removed fraction
+    # Material removed fraction — based on actual stock, not grid air.
+    # removable = stock voxels that are NOT reference material
     ref_material = score['reference_material']
-    total_in_work = score['total_voxels']
-    removable = total_in_work - ref_material if total_in_work > ref_material else 0
+    if stock_voxels > 0:
+        removable = max(0, stock_voxels - ref_material)
+    else:
+        # Fallback: use total_in_work (inflated by air, but better than nothing)
+        removable = max(0, score['total_voxels'] - ref_material)
     if removable > 0:
         material_removed = 1.0 - (score['undercut_count'] / removable)
         material_removed = max(0.0, material_removed)
@@ -190,18 +203,26 @@ def compute_combined_score(score: dict, program: GCodeProgram,
     actual_time = program.duration_seconds()
     mrr_raw = actual_removed_vol / actual_time if actual_time > 0 else 0.0
 
-    # Auto-compute target MRR if not provided:
-    # removable volume / 40 minutes — a reasonable target for a hobbyist CNC.
-    # Programs faster than 40 min cap at 1.0, slower ones score proportionally.
+    # Target MRR: 20 mm³/s — aggressive but achievable for Snapmaker Artisan
+    # with proper toolpath optimization. Higher target pushes for faster cuts.
     if target_mrr is None:
-        # Use stock - reference as the actual volume to remove
-        actual_removable_vol = max(0, stock_voxels - ref_material) * voxel_volume
-        target_mrr = actual_removable_vol / (40.0 * 60.0) if actual_removable_vol > 0 else 1.0
+        target_mrr = 20.0
 
     mrr_score = min(1.0, mrr_raw / target_mrr) if target_mrr > 0 else 0.0
 
+    # Nonlinear accuracy: -log10(1 - accuracy) / 2.6, normalized to [0, 1].
+    # Heavily rewards accuracy near 100%:
+    #   99.9% → 1.0 (full points)
+    #   99%   → 0.77
+    #   97%   → 0.59
+    #   95%   → 0.50 (half points = threshold for acceptable quality)
+    #   90%   → 0.38
+    import math
+    error_rate = max(1e-4, 1.0 - accuracy)  # clamp to avoid log(0)
+    accuracy_score = min(1.0, -math.log10(error_rate) / 2.6)
+
     metrics = {
-        'accuracy': accuracy,
+        'accuracy': accuracy_score,
         'efficiency': efficiency,
         'mrr': mrr_score,
         'material_removed': material_removed,
@@ -222,6 +243,7 @@ def compute_combined_score(score: dict, program: GCodeProgram,
         'all_pass': all_pass,
         'nogo_collisions': nogo_collisions,
         **metrics,
+        'accuracy_raw': accuracy,
         'mrr_raw': mrr_raw,
         'target_mrr': target_mrr,
         'combined_score': combined,
@@ -249,6 +271,29 @@ def print_score(score: dict, label: str = "",
     print(f"    Undercut:  {score['undercut_count']:,} voxels "
           f"({score['undercut_volume_mm3']:.1f} mm3)")
     print(f"    Accuracy:  {score['accuracy']*100:.1f}%")
+
+    if combined:
+        print()
+        w = combined.get('weights', {})
+        print(f"  Score breakdown (weights: acc={w.get('accuracy',70)}, mat={w.get('material_removed',15)}, mrr={w.get('mrr',10)}, eff={w.get('efficiency',5)}):")
+        acc_s = combined.get('accuracy', 0)
+        mat_s = combined.get('material_removed', 0)
+        mrr_s = combined.get('mrr', 0)
+        eff_s = combined.get('efficiency', 0)
+        wa = w.get('accuracy', 70)
+        wm = w.get('material_removed', 15)
+        wr = w.get('mrr', 10)
+        we = w.get('efficiency', 5)
+        tw = wa + wm + wr + we
+        print(f"    Accuracy:   {acc_s*100:5.1f}% -> {wa*acc_s:5.1f}/{wa}  "
+              f"(raw {combined.get('accuracy_raw', 0)*100:.1f}%, "
+              f"log-scaled)")
+        print(f"    Material:   {mat_s*100:5.1f}% -> {wm*mat_s:5.1f}/{wm}  "
+              f"(undercut {score['undercut_count']:,} voxels)")
+        print(f"    MRR:        {mrr_s*100:5.1f}% -> {wr*mrr_s:5.1f}/{wr}  "
+              f"({combined.get('mrr_raw', 0):.1f} / "
+              f"{combined.get('target_mrr', 0):.0f} mm3/s)")
+        print(f"    Efficiency: {eff_s*100:5.1f}% -> {we*eff_s:5.1f}/{we}")
 
     if program:
         print()

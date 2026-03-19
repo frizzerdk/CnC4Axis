@@ -6,12 +6,13 @@ import numpy as np
 
 from cnc.voxel.grid import VoxelGrid
 from cnc.voxel.shapes import fill_cylinder
-from cnc.tool.geometry import ToolProfile, ToolAssembly
+from cnc.tool.geometry import ToolProfile, Tool
+from cnc.tool.collision import check_spindle_clearance, _check_footprint_collision
 from cnc.sim.engine import SimEngine
 from cnc.sim.player import GCodePlayer
 from cnc.surface.marching_cubes import extract_surface
 from cnc.machine.config import SNAPMAKER_ARTISAN
-from cnc.machine.coordinates import workpiece_model_matrix
+from cnc.machine.coordinates import machine_to_workpiece, workpiece_model_matrix, rotate_footprint
 from cnc.tool.visualize import footprint_to_mesh
 
 from benchmark.score import score_result, compute_combined_score
@@ -22,11 +23,16 @@ AX = SNAPMAKER_ARTISAN.axes
 
 def run_benchmark(reference: VoxelGrid,
                   stock_radius: float,
-                  tool: ToolProfile,
+                  tool: Tool | ToolProfile,
                   stepover: float = 0.5,
                   feedrate: float = 600.0,
                   output_dir: Path | None = None,
-                  assembly: ToolAssembly | None = None) -> dict:
+                  assembly: Tool | None = None,
+                  angles: list[float] | None = None,
+                  continuous: bool = False,
+                  y_step: float | None = None,
+                  z_step: float | None = None,
+                  **toolpath_kwargs) -> dict:
     """Run the full benchmark pipeline.
 
     1. Create stock cylinder (same grid dims as reference)
@@ -35,15 +41,20 @@ def run_benchmark(reference: VoxelGrid,
     4. Score the result
 
     Args:
+        tool: Either a Tool (preferred) or a bare ToolProfile (wrapped automatically).
         output_dir: If set, saves timelapse.gif, final.png, turntable.gif.
-        assembly: Tool assembly for nogo collision detection. If None, one is
-                  created with default dimensions.
+        assembly: Deprecated — use Tool directly.
 
     Returns:
         Dict with 'score', 'combined', 'program', 'carved_grid', 'reference_grid'.
     """
-    if assembly is None:
-        assembly = ToolAssembly(tool)
+    # Normalize to Tool
+    if isinstance(tool, Tool):
+        full_tool = tool
+    elif assembly is not None and isinstance(assembly, Tool):
+        full_tool = assembly
+    else:
+        full_tool = Tool(tool)
 
     stock = VoxelGrid(size_mm=tuple(reference.size_mm),
                       resolution=reference.resolution,
@@ -54,36 +65,63 @@ def run_benchmark(reference: VoxelGrid,
     program = generate_toolpath(
         reference=reference,
         stock_radius=stock_radius,
-        tool=tool,
+        tool=full_tool,
         stepover=stepover,
         feedrate=feedrate,
         stock=stock,
+        angles=angles,
+        continuous=continuous,
+        y_step=y_step,
+        z_step=z_step,
+        **toolpath_kwargs,
     )
 
-    engine = SimEngine(stock, tool, assembly=assembly)
+    import time as _time
+
+    # ONE simulation, ONE grid — the GCodePlayer + SimEngine is the ground truth.
+    # _fast_simulate is only used for collision counting (no material removal).
+    engine = SimEngine(stock, full_tool, stock_radius=stock_radius)
     player = GCodePlayer(program, engine, speed_multiplier=1000.0)
 
-    # Always use fast simulation for accurate material removal
-    import time as _time
     print(f"  Simulating {len(program.moves):,} moves...")
     _t0 = _time.perf_counter()
-    _fast_simulate(stock, tool, program)
-    print(f"  Simulation done ({_time.perf_counter()-_t0:.1f}s)")
 
     if output_dir:
-        # Re-simulate with player on a fresh stock for render only
-        render_stock = VoxelGrid(size_mm=tuple(reference.size_mm),
-                                 resolution=reference.resolution,
-                                 origin=reference.origin.copy())
-        fill_cylinder(render_stock, axis=AX.rotary, radius=stock_radius)
-        render_engine = SimEngine(render_stock, tool)
-        render_player = GCodePlayer(program, render_engine, speed_multiplier=1000.0)
-        _simulate_with_render(render_stock, tool, render_player, program,
+        from pathlib import Path as _Path
+        output_dir = _Path(output_dir)
+        # ONE simulation drives both the timelapse AND the scoring.
+        # The player steps through every move; frames are captured along the way.
+        _simulate_with_render(stock, full_tool, player, program,
                               stock_radius, reference, output_dir)
+    else:
+        # No rendering — just step through all moves
+        total_moves = len(program.moves)
+        for target_move in range(total_moves):
+            while player.move_index <= target_move and not player.finished:
+                player.step(1.0 / 60.0)
+        while not player.finished:
+            player.step(1.0 / 60.0)
 
-    result = score_result(stock, reference)
+    print(f"  Simulation done ({_time.perf_counter()-_t0:.1f}s)")
+
+    # Collision stats from the engine's event log (same simulation)
+    summary = engine.event_summary()
+    by_type = summary['by_type']
+    nogo_collisions = by_type.get('nogo_collision', 0)
+    spindle_collisions = by_type.get('spindle_breach', 0)
+    rapid_collisions = by_type.get('rapid_collision', 0)
+    total_collisions = nogo_collisions + spindle_collisions + rapid_collisions
+    if total_collisions > 0:
+        print(f"  Events: {nogo_collisions} nogo, {spindle_collisions} spindle, "
+              f"{rapid_collisions} rapid")
+
+    if output_dir and engine.events:
+        n_written = engine.write_event_log(output_dir / 'events.log')
+        print(f"  -> {output_dir / 'events.log'} ({n_written} events)")
+
+    result = score_result(stock, reference, tool_radius=full_tool.radius)
     combined = compute_combined_score(
-        result, program, engine.total_nogo_collisions,
+        result, program, nogo_collisions,  # only nogo counts as collision
         stock_voxels=initial_stock_voxels,
         voxel_volume=reference.resolution ** 3)
 
@@ -93,23 +131,32 @@ def run_benchmark(reference: VoxelGrid,
         'program': program,
         'carved_grid': stock,
         'reference_grid': reference,
+        'event_summary': summary,
     }
 
 
-def _fast_simulate(stock: VoxelGrid, tool: ToolProfile, program):
-    """Fast simulation: process G-code moves directly without interpolation.
+def _fast_simulate(stock: VoxelGrid, tool: Tool, program,
+                   stock_radius: float | None = None):
+    """Fast simulation with collision tracking.
 
-    Skips collision detection, per-step counting, and player overhead.
-    Just stamps/sweeps the tool footprint at each move position.
+    Processes G-code moves directly without interpolation.
+    Checks nogo footprint and spindle clearance at each position.
+
+    Returns:
+        Dict with collision counts.
     """
-    from cnc.machine.coordinates import machine_to_workpiece, rotate_footprint
     from cnc.tool.sweep import apply_sweep, _subtract_footprint_direct
 
     import time as _time
     res = stock.resolution
     fp_cache = {}
+    nogo_cache = {}
     n_moves = len(program.moves)
-    report_interval = max(1, n_moves // 10)  # report every 10%
+    report_interval = max(1, n_moves // 10)
+
+    nogo_collisions = 0
+    spindle_collisions = 0
+    rapid_collisions = 0
 
     prev_pos = None
     prev_angle = None
@@ -120,20 +167,36 @@ def _fast_simulate(stock: VoxelGrid, tool: ToolProfile, program):
 
         a = move.a_angle if move.a_angle is not None else (prev_angle or 0.0)
 
-        if move.is_rapid:
-            prev_pos = move.target.copy()
-            prev_angle = a
-            continue
-
-        # Get rotated footprint (cached)
+        # Get rotated footprints (cached)
         a_key = a % 360
         if a_key not in fp_cache:
-            fp_cache[a_key] = rotate_footprint(
-                tool.get_footprint(res), a)
+            fp_cache[a_key] = rotate_footprint(tool.get_footprint(res), a)
+            nogo_cache[a_key] = rotate_footprint(tool.nogo_footprint(res), a)
 
         footprint = fp_cache[a_key]
+        nogo_fp = nogo_cache[a_key]
         wp = machine_to_workpiece(move.target, a)
 
+        # Check nogo collision
+        center_idx = stock.world_to_index(wp)[0]
+        nogo_count = _check_footprint_collision(stock, nogo_fp, center_idx)
+        if nogo_count > 0:
+            nogo_collisions += nogo_count
+
+        # Check spindle clearance
+        if stock_radius is not None:
+            machine_z = float(move.target[2])
+            if check_spindle_clearance(machine_z, tool.spindle_clearance_z, stock_radius):
+                spindle_collisions += 1
+
+        # Track rapid collisions separately (rapid through stock = crash)
+        if move.is_rapid:
+            cutter_count = _check_footprint_collision(stock, footprint, center_idx)
+            if cutter_count > 0:
+                rapid_collisions += 1
+
+        # The cutter ALWAYS removes material — spindle doesn't stop on rapids.
+        # This is faithful to real machine behavior.
         if (prev_pos is not None and prev_angle is not None
                 and abs(prev_angle - a) < 0.01):
             prev_wp = machine_to_workpiece(prev_pos, a)
@@ -141,14 +204,18 @@ def _fast_simulate(stock: VoxelGrid, tool: ToolProfile, program):
             if dist > res * 0.5:
                 apply_sweep(stock, footprint, prev_wp, wp)
             else:
-                center_idx = stock.world_to_index(wp)[0]
                 _subtract_footprint_direct(stock, footprint, center_idx)
         else:
-            center_idx = stock.world_to_index(wp)[0]
             _subtract_footprint_direct(stock, footprint, center_idx)
 
         prev_pos = move.target.copy()
         prev_angle = a
+
+    return {
+        'nogo_collisions': nogo_collisions,
+        'spindle_collisions': spindle_collisions,
+        'rapid_collisions': rapid_collisions,
+    }
 
 
 def _save_turntable_reverse(r, path, n_frames=36, duration_ms=80):
@@ -263,16 +330,30 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
     if ref_mesh:
         ref_overlay.update_mesh(*ref_mesh)
 
-    # Tool overlay in machine space
-    tool_overlay = r.add_overlay(color=(1.0, 0.2, 0.1), alpha=0.5,
-                                 machine_space=True)
-    base_tool_mesh = footprint_to_mesh(tool.get_footprint(stock.resolution),
-                                       stock.resolution)
+    # Tool overlays in machine space: cutter (green), stage1 (yellow), stage2 (orange)
+    res = stock.resolution
+    cutter_overlay = r.add_overlay(color=(0.2, 0.9, 0.2), alpha=0.5,
+                                   machine_space=True)
+    stage1_overlay = r.add_overlay(color=(1.0, 0.9, 0.1), alpha=0.5,
+                                    machine_space=True)
+    stage2_overlay = r.add_overlay(color=(1.0, 0.5, 0.1), alpha=0.5,
+                                    machine_space=True)
 
-    def update_tool():
-        if base_tool_mesh:
-            v, f, n = base_tool_mesh
-            tool_overlay.update_mesh(v + player.position.astype(np.float32), f, n)
+    base_cutter_mesh = footprint_to_mesh(tool.cutting_footprint(res), res)
+    base_stage1_mesh = footprint_to_mesh(tool.stage1_footprint(res), res)
+    base_stage2_mesh = footprint_to_mesh(tool.stage2_footprint(res), res)
+
+    def update_tool_overlays():
+        pos = player.position.astype(np.float32)
+        if base_cutter_mesh:
+            v, f, n = base_cutter_mesh
+            cutter_overlay.update_mesh(v + pos, f, n)
+        if base_stage1_mesh:
+            v, f, n = base_stage1_mesh
+            stage1_overlay.update_mesh(v + pos, f, n)
+        if base_stage2_mesh:
+            v, f, n = base_stage2_mesh
+            stage2_overlay.update_mesh(v + pos, f, n)
 
     # Reference shape alone
     r.model_matrix = np.eye(4, dtype=np.float32)
@@ -285,7 +366,7 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
     result = extract_surface(stock)
     if result:
         r.mesh_renderer.update_mesh(*result)
-    update_tool()
+    update_tool_overlays()
     r.save_screenshot(output_dir / "01_initial.png")
     print(f"  -> {output_dir / '01_initial.png'}")
 
@@ -328,7 +409,7 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
                 if imc_mesh:
                     r.mesh_renderer.update_mesh(*imc_mesh)
                 pending_dirty = set()
-            update_tool()
+            update_tool_overlays()
             r.model_matrix = workpiece_model_matrix(player.a_angle)
             r.camera.azimuth = 45 - player.progress * 60
             frames.append(r.render_frame().convert('RGB'))
@@ -337,19 +418,25 @@ def _simulate_with_render(stock, tool, player, program, stock_radius,
     while not player.finished:
         player.step(1.0 / 30.0)
 
-    # Final frame (no tool) — plain carved mesh
+    # Everything uses the same stock — one simulation, one truth.
     result = extract_surface(stock)
     if result:
         r.mesh_renderer.update_mesh(*result)
     r.model_matrix = workpiece_model_matrix(0)
-    if base_tool_mesh:
-        v, f, n = base_tool_mesh
-        tool_overlay.update_mesh(v + np.array([0, 0, 200], dtype=np.float32), f, n)
+    # Hide tool overlays
+    _hide_v = np.array([[9999, 9999, 9999]], dtype=np.float32)
+    _hide_f = np.array([[0, 0, 0]], dtype=np.int32)
+    _hide_n = np.array([[0, 0, 1]], dtype=np.float32)
+    if base_cutter_mesh:
+        cutter_overlay.update_mesh(_hide_v, _hide_f, _hide_n)
+    if base_stage1_mesh:
+        stage1_overlay.update_mesh(_hide_v, _hide_f, _hide_n)
+    if base_stage2_mesh:
+        stage2_overlay.update_mesh(_hide_v, _hide_f, _hide_n)
 
     r.save_screenshot(output_dir / "final.png")
     print(f"  -> {output_dir / 'final.png'}")
 
-    # Color-coded comparison: replace the main mesh with green/white/red overlays
     _render_comparison(stock, reference, r, output_dir)
 
     # Timelapse

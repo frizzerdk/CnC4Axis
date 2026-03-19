@@ -1,0 +1,29 @@
+=== Benchmark Results ===
+Shape: DNA helix
+Resolution: 0.3mm
+Stock: 35.0mm dia x 35.0mm cylinder
+Tool: 20deg V-bit (0.3mm tip)
+Stepover: 0.15mm
+
+PASS/FAIL:
+  Collision-free:  PASS
+  Zero overcut:    PASS
+  X-ordered:       PASS
+
+G-code: 30680 moves, 28805 cutting
+
+Carving:
+  Overcut:   0 voxels (0.0 mm3)
+  Undercut:  84,074 voxels (2270.0 mm3)
+  Accuracy:  96.3%
+
+Motion:
+  Cutting distance:  20,792.1 mm
+  Rapid distance:    11,292.3 mm
+  Efficiency:        64.8%
+  Estimated time:    36m 32s
+  MRR:               15.37 mm3/s (target: 20.00)
+
+Combined score:  89.2 / 100
+
+Wall time: 29.9s

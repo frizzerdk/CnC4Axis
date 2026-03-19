@@ -62,30 +62,42 @@ class GCodeProgram:
 
     @property
     def cutting_time_seconds(self) -> float:
-        """Estimated time for G1 moves based on feedrate."""
+        """Estimated time for G1 moves (linear feedrate + A rotation)."""
+        from cnc.machine.config import SNAPMAKER_ARTISAN
+        max_a_speed = SNAPMAKER_ARTISAN.max_a_speed
         t = 0.0
+        prev_a = 0.0
         for i in range(1, len(self.moves)):
+            cur_a = self.moves[i].a_angle if self.moves[i].a_angle is not None else prev_a
             if self.moves[i].is_rapid:
+                prev_a = cur_a
                 continue
             d = np.linalg.norm(self.moves[i].target - self.moves[i - 1].target)
-            if d < 1e-9:
-                continue
             fr = self.moves[i].feedrate if self.moves[i].feedrate > 0 else 600.0
-            t += d / (fr / 60.0)
+            linear_time = d / (fr / 60.0) if d > 1e-9 else 0.0
+            a_time = abs(cur_a - prev_a) / max_a_speed if abs(cur_a - prev_a) > 0.01 else 0.0
+            t += max(linear_time, a_time)
+            prev_a = cur_a
         return t
 
     @property
     def rapid_time_seconds(self) -> float:
-        """Estimated time for G0 moves at default rapid speed (6000 mm/min)."""
+        """Estimated time for G0 moves (linear rapid + A rotation)."""
+        from cnc.machine.config import SNAPMAKER_ARTISAN
+        max_a_speed = SNAPMAKER_ARTISAN.max_a_speed
+        rapid_speed = SNAPMAKER_ARTISAN.max_feedrate / 60.0
         t = 0.0
-        rapid_speed = 6000.0 / 60.0  # mm/s
+        prev_a = 0.0
         for i in range(1, len(self.moves)):
+            cur_a = self.moves[i].a_angle if self.moves[i].a_angle is not None else prev_a
             if not self.moves[i].is_rapid:
+                prev_a = cur_a
                 continue
             d = np.linalg.norm(self.moves[i].target - self.moves[i - 1].target)
-            if d < 1e-9:
-                continue
-            t += d / rapid_speed
+            linear_time = d / rapid_speed if d > 1e-9 else 0.0
+            a_time = abs(cur_a - prev_a) / max_a_speed if abs(cur_a - prev_a) > 0.01 else 0.0
+            t += max(linear_time, a_time)
+            prev_a = cur_a
         return t
 
     def duration_seconds(self) -> float:

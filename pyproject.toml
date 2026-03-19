@@ -9,6 +9,7 @@ dependencies = [
     "numba>=0.64.0",
     "numpy>=2.4.3",
     "pyglet>=2.1.13",
+    "pymupdf>=1.27.2",
     "scikit-image>=0.26.0",
     "trimesh>=4.11.3",
 ]

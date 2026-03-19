@@ -164,20 +164,23 @@ class TestEngineFrameTransform:
         diff = np.sum(np.abs(grid0.data.astype(int) - grid90.data.astype(int)))
         assert diff > 0, "A=0 and A=90 should cut in different locations"
 
-    def test_engine_resets_on_angle_change(self):
-        """Engine should not sweep between positions at different A-angles."""
+    def test_engine_sweeps_during_angle_change(self):
+        """Engine sweeps through intermediate angles during A-axis rotation."""
         engine, grid = self._make_engine(size=30.0, resolution=1.0)
         initial = grid.count_material()
 
-        # Cut at A=0, then at A=90 (different position in workpiece space)
+        # Cut at A=0
         engine.step(np.array([0.0, 0.0, 5.0]), 0.0, cutting=True)
         removed_1 = initial - grid.count_material()
 
         before_2 = grid.count_material()
+        # Rotate to A=90 — sweeps through intermediate angles
         engine.step(np.array([0.0, 0.0, 5.0]), 90.0, cutting=True)
         removed_2 = before_2 - grid.count_material()
 
-        # Each cut should be a single stamp, not a sweep between them
-        # (A stamp of a FlatEndMill r=2 fl=4 at res=1.0 is a small number of voxels)
+        # First cut is a single stamp
         assert removed_1 < 200, f"First cut removed too many: {removed_1}"
-        assert removed_2 < 200, f"Second cut removed too many: {removed_2}"
+        # A rotation sweep should remove MORE than a single stamp
+        assert removed_2 > removed_1, (
+            f"A rotation should sweep more than a stamp: "
+            f"stamp={removed_1}, rotation={removed_2}")

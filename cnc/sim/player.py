@@ -4,6 +4,7 @@ import numpy as np
 
 from cnc.gcode.types import GCodeProgram, GMove
 from cnc.sim.engine import SimEngine
+from cnc.machine.config import SNAPMAKER_ARTISAN
 
 
 class GCodePlayer:
@@ -73,8 +74,14 @@ class GCodePlayer:
                            else np.array([0.0, 0.0, 0.0]))
 
             dist = np.linalg.norm(move.target - prev_target)
-            if dist < 1e-6:
-                # Zero-distance move (A-axis change, etc.)
+
+            # A-axis rotation distance and time
+            a_target = move.a_angle if move.a_angle is not None else self.a_angle
+            a_delta = abs(a_target - self.a_angle)
+            a_time = a_delta / SNAPMAKER_ARTISAN.max_a_speed if a_delta > 0.01 else 0.0
+
+            if dist < 1e-6 and a_time < 1e-6:
+                # Zero-distance, zero-rotation move
                 if move.a_angle is not None:
                     self.a_angle = move.a_angle
                 self.position = move.target.copy()
@@ -84,7 +91,10 @@ class GCodePlayer:
 
             feedrate = move.feedrate if move.feedrate > 0 else 6000.0
             speed = feedrate / 60.0
-            move_duration = dist / speed
+            linear_time = dist / speed if dist > 1e-6 else 0.0
+            # Move takes the longer of linear travel or A rotation
+            # (machine moves all axes simultaneously, limited by slowest)
+            move_duration = max(linear_time, a_time)
 
             time_left_in_move = move_duration * (1.0 - self.t)
             if remaining >= time_left_in_move:
@@ -95,13 +105,17 @@ class GCodePlayer:
                 new_pos = move.target.copy()
                 is_cutting = not move.is_rapid
 
+                if move.a_angle is not None:
+                    self.a_angle = move.a_angle
+
                 if is_cutting:
                     cutting = True
                     result = self.engine.step(new_pos, self.a_angle, cutting=True)
                     total_removed += result.get('voxels_removed', 0)
+                else:
+                    # Rapids: update engine position tracking (no cutting)
+                    self.engine.step(new_pos, self.a_angle, cutting=False)
 
-                if move.a_angle is not None:
-                    self.a_angle = move.a_angle
                 self.position = new_pos
                 self.move_index += 1
                 self.t = 0.0
@@ -114,6 +128,9 @@ class GCodePlayer:
                 new_pos = prev_target + (move.target - prev_target) * self.t
                 is_cutting = not move.is_rapid
 
+                if move.a_angle is not None:
+                    self.a_angle = move.a_angle
+
                 if is_cutting:
                     cutting = True
                     result = self.engine.step(new_pos, self.a_angle, cutting=True)
@@ -122,8 +139,6 @@ class GCodePlayer:
                     # Rapids: update engine tracking (no cutting)
                     self.engine.step(new_pos, self.a_angle, cutting=False)
 
-                if move.a_angle is not None:
-                    self.a_angle = move.a_angle
                 self.position = new_pos
                 remaining = 0
 

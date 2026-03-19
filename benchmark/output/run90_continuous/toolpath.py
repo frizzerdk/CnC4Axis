@@ -1,0 +1,821 @@
+"""Indexed 4-axis rotary toolpath — material-aware scanline cuts.
+
+Key optimizations over naive approach:
+1. Material-aware: tracks stock surface, skips cutting where material
+   is already removed by previous angles.
+2. Segment splitting: breaks scanlines into segments with actual material,
+   skipping air gaps entirely.
+3. Smart retract: retracts to local clearance instead of global retract_z.
+
+For cardinal angles (0/90/180/270): uses exact 3D forbidden zone at normal
+resolutions, fast 2D heightmap at 0.1mm+.
+For non-cardinal angles: uses padded 3D forbidden zone.
+"""
+
+import numpy as np
+
+from cnc.voxel.grid import VoxelGrid
+from cnc.tool.geometry import ToolProfile, Tool
+from cnc.gcode.parser import parse_gcode
+from cnc.gcode.types import GCodeProgram
+from cnc.machine.coordinates import machine_to_workpiece, rotate_footprint
+from cnc.machine.config import SNAPMAKER_ARTISAN
+
+AX = SNAPMAKER_ARTISAN.axes
+
+
+# --- Tool kernel for 2D heightmap (0.1mm fast path) ---
+
+def _compute_tool_kernel_2d(tool: Tool | ToolProfile, resolution: float) -> np.ndarray:
+    """2D tool height offset kernel for grey dilation."""
+    fp = tool.get_footprint(resolution)
+    if len(fp) == 0:
+        return np.zeros((1, 1))
+
+    dx_range = (fp[:, 0].min(), fp[:, 0].max())
+    dy_range = (fp[:, 1].min(), fp[:, 1].max())
+    kw = dx_range[1] - dx_range[0] + 1
+    kh = dy_range[1] - dy_range[0] + 1
+
+    min_dz = np.full((kw, kh), np.inf)
+    for i in range(len(fp)):
+        ix = fp[i, 0] - dx_range[0]
+        iy = fp[i, 1] - dy_range[0]
+        dz = fp[i, 2]
+        if dz < min_dz[ix, iy]:
+            min_dz[ix, iy] = dz
+
+    return np.where(np.isfinite(min_dz), -min_dz, -np.inf)
+
+
+def _grey_dilate(heightmap: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Grey dilation: for each position, max of (heightmap + kernel)."""
+    kh, kw = kernel.shape
+    pad_x = kh // 2
+    pad_y = kw // 2
+    padded = np.pad(heightmap, ((pad_x, kh - 1 - pad_x), (pad_y, kw - 1 - pad_y)),
+                    mode='constant', constant_values=-np.inf)
+    result = np.full_like(heightmap, -np.inf)
+    for di in range(kh):
+        for dj in range(kw):
+            if kernel[di, dj] == -np.inf:
+                continue
+            shifted = padded[di:di + heightmap.shape[0], dj:dj + heightmap.shape[1]]
+            np.maximum(result, shifted + kernel[di, dj], out=result)
+    return result
+
+
+def _compute_cardinal_safe_z(reference: VoxelGrid, tool: ToolProfile,
+                              angle: float) -> np.ndarray:
+    """Fast 2D safe-Z for cardinal angles (large grids only)."""
+    ref = reference.data > 0
+    shape = ref.shape
+    kernel = _compute_tool_kernel_2d(tool, reference.resolution)
+    angle_mod = angle % 360
+
+    if angle_mod == 0:
+        hmap = np.full((shape[0], shape[1]), -np.inf)
+        for iz in range(shape[2] - 1, -1, -1):
+            update = ref[:, :, iz] & (hmap == -np.inf)
+            hmap[update] = float(iz)
+        return _grey_dilate(hmap, kernel)
+
+    elif angle_mod == 90:
+        hmap = np.full((shape[0], shape[2]), -np.inf)
+        for iy in range(shape[1] - 1, -1, -1):
+            update = ref[:, iy, :] & (hmap == -np.inf)
+            hmap[update] = float(iy)
+        return _grey_dilate(hmap, kernel)
+
+    elif angle_mod == 180:
+        hmap = np.full((shape[0], shape[1]), -np.inf)
+        for iz in range(shape[2]):
+            update = ref[:, :, iz] & (hmap == -np.inf)
+            hmap[update] = float(-iz)
+        return _grey_dilate(hmap, kernel)
+
+    elif angle_mod == 270:
+        hmap = np.full((shape[0], shape[2]), -np.inf)
+        for iy in range(shape[1]):
+            update = ref[:, iy, :] & (hmap == -np.inf)
+            hmap[update] = float(-iy)
+        return _grey_dilate(hmap, kernel)
+
+    raise ValueError(f"Not a cardinal angle: {angle}")
+
+
+def _cardinal_lookup_vec(dilated, reference, angle, ix, y_arr, stock_radius):
+    """Vectorized lookup of safe machine Z for all Y positions."""
+    res = reference.resolution
+    origin = reference.origin
+    shape = reference.shape
+    angle_mod = angle % 360
+    n_y = len(y_arr)
+    unconstrained = -stock_radius - res
+    result = np.full(n_y, unconstrained)
+
+    if angle_mod == 0:
+        iy = ((y_arr - origin[1]) / res).astype(np.intp)
+        valid = (iy >= 0) & (iy < shape[1])
+        vals = np.where(valid, dilated[ix, np.clip(iy, 0, shape[1]-1)], -np.inf)
+        finite = np.isfinite(vals)
+        result[finite] = vals[finite] * res + origin[2]
+    elif angle_mod == 90:
+        iz_wp = ((-y_arr - origin[2]) / res).astype(np.intp)
+        valid = (iz_wp >= 0) & (iz_wp < shape[2])
+        vals = np.where(valid, dilated[ix, np.clip(iz_wp, 0, shape[2]-1)], -np.inf)
+        finite = np.isfinite(vals)
+        result[finite] = vals[finite] * res + origin[1]
+    elif angle_mod == 180:
+        iy = ((-y_arr - origin[1]) / res).astype(np.intp)
+        valid = (iy >= 0) & (iy < shape[1])
+        vals = np.where(valid, dilated[ix, np.clip(iy, 0, shape[1]-1)], -np.inf)
+        finite = np.isfinite(vals)
+        result[finite] = -(vals[finite] * res + origin[2])
+    elif angle_mod == 270:
+        iz_wp = ((y_arr - origin[2]) / res).astype(np.intp)
+        valid = (iz_wp >= 0) & (iz_wp < shape[2])
+        vals = np.where(valid, dilated[ix, np.clip(iz_wp, 0, shape[2]-1)], -np.inf)
+        finite = np.isfinite(vals)
+        result[finite] = -(vals[finite] * res + origin[1])
+
+    return result
+
+
+# --- 3D forbidden zone ---
+
+def _compute_3d_forbidden(reference: VoxelGrid, tool: Tool | ToolProfile,
+                           angle: float) -> np.ndarray:
+    """Compute 3D forbidden zone. Pads footprint only for non-cardinal angles."""
+    res = reference.resolution
+    base_fp = tool.get_footprint(res)
+    rfp = rotate_footprint(base_fp, angle)
+
+    is_cardinal = (angle % 90 == 0)
+    if not is_cardinal:
+        padded = set(map(tuple, rfp.tolist()))
+        for dx in [-1, 0, 1]:
+            for dy in [-1, 0, 1]:
+                for dz in [-1, 0, 1]:
+                    for v in rfp:
+                        padded.add((v[0]+dx, v[1]+dy, v[2]+dz))
+        rfp = np.array(list(padded), dtype=np.int64)
+
+    # FFT-based dilation: O(N log N) instead of O(N * K).
+    # Makes 0.1mm resolution feasible (~4s vs hours).
+    from scipy.signal import fftconvolve
+
+    ref = reference.data > 0
+    shape = ref.shape
+
+    # Build convolution kernel from reflected footprint offsets.
+    # forbidden[n] = True if exists f in rfp such that ref[n + f] == True
+    # = (ref ★ kernel_at_{-f}) > 0.5
+    neg_rfp = -rfp
+    mins = neg_rfp.min(axis=0)
+    maxs = neg_rfp.max(axis=0)
+    kernel_shape = tuple(int(maxs[i] - mins[i] + 1) for i in range(3))
+    kernel = np.zeros(kernel_shape, dtype=np.float32)
+    local = neg_rfp - mins
+    kernel[local[:, 0], local[:, 1], local[:, 2]] = 1.0
+
+    conv = fftconvolve(ref.astype(np.float32), kernel, mode='full')
+    origin = -mins
+    crop = tuple(slice(int(origin[i]), int(origin[i]) + shape[i]) for i in range(3))
+    forbidden = conv[crop] > 0.5
+
+    return forbidden
+
+
+# --- Stock surface tracking ---
+
+def _stock_surface_z(stock_radius: float, y_m: float) -> float:
+    """Machine-space Z of the stock cylinder surface at Y position."""
+    r2 = stock_radius * stock_radius
+    y2 = y_m * y_m
+    if y2 >= r2:
+        return -stock_radius
+    return np.sqrt(r2 - y2)
+
+
+def _compute_stock_heightmap(stock: VoxelGrid, angle: float,
+                              origin, res, shape) -> np.ndarray:
+    """Compute max Z (in voxel indices) of remaining stock material per column.
+
+    For cardinal angles, this is a fast axis projection of the stock grid.
+    Returns 2D array matching the reference grid shape for the appropriate axes.
+    """
+    s = stock.data > 0
+    angle_mod = angle % 360
+
+    if angle_mod == 0:
+        # Looking down Z+. For each (ix, iy), max iz with material.
+        hmap = np.full((shape[0], shape[1]), -1, dtype=np.int32)
+        for iz in range(shape[2] - 1, -1, -1):
+            update = s[:, :, iz] & (hmap < 0)
+            hmap[update] = iz
+        return hmap
+    elif angle_mod == 90:
+        hmap = np.full((shape[0], shape[2]), -1, dtype=np.int32)
+        for iy in range(shape[1] - 1, -1, -1):
+            update = s[:, iy, :] & (hmap < 0)
+            hmap[update] = iy
+        return hmap
+    elif angle_mod == 180:
+        hmap = np.full((shape[0], shape[1]), -1, dtype=np.int32)
+        for iz in range(shape[2]):
+            update = s[:, :, iz] & (hmap < 0)
+            hmap[update] = iz
+        return hmap
+    elif angle_mod == 270:
+        hmap = np.full((shape[0], shape[2]), -1, dtype=np.int32)
+        for iy in range(shape[1]):
+            update = s[:, iy, :] & (hmap < 0)
+            hmap[update] = iy
+        return hmap
+
+    # Non-cardinal: fall back to cylinder surface (no optimization)
+    return None
+
+
+def _stock_heightmap_profile(stock_hmap, angle, ix, y_arr,
+                              origin, res, shape, stock_radius):
+    """Convert stock heightmap to machine-Z surface at Y positions."""
+    if stock_hmap is None:
+        # Fallback: cylinder surface
+        return np.array([_stock_surface_z(stock_radius, float(y)) for y in y_arr])
+
+    n_y = len(y_arr)
+    result = np.full(n_y, -stock_radius)
+    angle_mod = angle % 360
+
+    if angle_mod == 0:
+        iy = ((y_arr - origin[1]) / res).astype(np.intp)
+        valid = (iy >= 0) & (iy < shape[1])
+        hvals = np.where(valid, stock_hmap[ix, np.clip(iy, 0, shape[1]-1)], -1)
+        has_mat = hvals >= 0
+        result[has_mat] = hvals[has_mat] * res + origin[2] + res
+    elif angle_mod == 90:
+        iz_wp = ((-y_arr - origin[2]) / res).astype(np.intp)
+        valid = (iz_wp >= 0) & (iz_wp < shape[2])
+        hvals = np.where(valid, stock_hmap[ix, np.clip(iz_wp, 0, shape[2]-1)], -1)
+        has_mat = hvals >= 0
+        result[has_mat] = hvals[has_mat] * res + origin[1] + res
+    elif angle_mod == 180:
+        iy = ((-y_arr - origin[1]) / res).astype(np.intp)
+        valid = (iy >= 0) & (iy < shape[1])
+        hvals = np.where(valid, stock_hmap[ix, np.clip(iy, 0, shape[1]-1)], -1)
+        has_mat = hvals >= 0
+        # angle 180: machine Z = -workpiece Z, stock_hmap has min iz
+        result[has_mat] = -(hvals[has_mat] * res + origin[2])
+    elif angle_mod == 270:
+        iz_wp = ((y_arr - origin[2]) / res).astype(np.intp)
+        valid = (iz_wp >= 0) & (iz_wp < shape[2])
+        hvals = np.where(valid, stock_hmap[ix, np.clip(iz_wp, 0, shape[2]-1)], -1)
+        has_mat = hvals >= 0
+        result[has_mat] = -(hvals[has_mat] * res + origin[1])
+
+    return result
+
+
+# --- G-code generation helpers ---
+
+def _emit_scanline(lines, y_order, safe_zs, stock_zs,
+                    x_val, angle, feedrate, retract_z, stock_radius, res,
+                    is_first_scanline: bool = True):
+    """Generate G-code for one scanline.
+
+    Args:
+        is_first_scanline: If True, does full retract+approach. If False,
+            just steps X at current Z (assumes zig-zag continuity from
+            previous scanline at the same Y end).
+
+    Returns number of cutting moves generated.
+    """
+    n_y = len(y_order)
+    cut_margin = res * 0.5
+    needs_cut = (stock_zs > safe_zs + cut_margin) & (safe_zs < stock_radius)
+
+    if not np.any(needs_cut):
+        return 0
+
+    cut_indices = np.where(needs_cut)[0]
+    if len(cut_indices) == 0:
+        return 0
+
+    seg_start = cut_indices[0]
+    seg_end = cut_indices[-1]
+    y_start = float(y_order[seg_start])
+    z_first = float(safe_zs[seg_start])
+
+    if is_first_scanline:
+        # Full approach: retract, position, plunge
+        lines.append(f"G0 Z{retract_z:.3f}")
+        lines.append(f"G0 X{x_val:.3f} Y{y_start:.3f}")
+        lines.append(f"G0 Z{z_first:.3f}")
+    else:
+        # Continuous X stepping: small lift, step X, plunge.
+        # Clearance of 1mm is enough since X step is tiny (0.15mm).
+        transition_z = z_first + 1.0
+        lines.append(f"G0 Z{transition_z:.3f}")
+        lines.append(f"G0 X{x_val:.3f} Y{y_start:.3f}")
+        lines.append(f"G0 Z{z_first:.3f}")
+
+    # Cut the segment
+    z_prev = z_first
+    z_threshold = res * 3
+    n_cuts = 0
+    for i in range(seg_start, seg_end + 1):
+        y_i = float(y_order[i])
+        z_i = float(safe_zs[i])
+        dz = abs(z_i - z_prev)
+
+        if dz < z_threshold:
+            lines.append(f"G1 Y{y_i:.3f} Z{z_i:.3f} F{feedrate}")
+        else:
+            z_safe = max(z_prev, z_i)
+            if z_safe > z_prev + 0.01:
+                lines.append(f"G1 Z{z_safe:.3f} F{feedrate}")
+            lines.append(f"G1 Y{y_i:.3f} F{feedrate}")
+            if z_i < z_safe - 0.01:
+                lines.append(f"G1 Z{z_i:.3f} F{feedrate}")
+
+        z_prev = z_i
+        n_cuts += 1
+
+    # Don't retract at end — let the next scanline handle its own approach
+    return n_cuts
+
+
+def _simulate_angle_on_stock(stock: VoxelGrid, tool: Tool | ToolProfile,
+                              program: GCodeProgram, angle: float):
+    """Fast-simulate the G-code on the stock grid (no collision checks)."""
+    from cnc.tool.sweep import apply_sweep, _subtract_footprint_direct
+
+    res = stock.resolution
+    fp_cache = {}
+    prev_pos = None
+    prev_angle = None
+
+    for move in program.moves:
+        a = move.a_angle if move.a_angle is not None else (prev_angle or 0.0)
+        if move.is_rapid:
+            prev_pos = move.target.copy()
+            prev_angle = a
+            continue
+
+        a_key = a % 360
+        if a_key not in fp_cache:
+            fp_cache[a_key] = rotate_footprint(tool.get_footprint(res), a)
+
+        footprint = fp_cache[a_key]
+        wp = machine_to_workpiece(move.target, a)
+
+        if (prev_pos is not None and prev_angle is not None
+                and abs(prev_angle - a) < 0.01):
+            prev_wp = machine_to_workpiece(prev_pos, a)
+            dist = np.linalg.norm(wp - prev_wp)
+            if dist > res * 0.5:
+                apply_sweep(stock, footprint, prev_wp, wp)
+            else:
+                center_idx = stock.world_to_index(wp)[0]
+                _subtract_footprint_direct(stock, footprint, center_idx)
+        else:
+            center_idx = stock.world_to_index(wp)[0]
+            _subtract_footprint_direct(stock, footprint, center_idx)
+
+        prev_pos = move.target.copy()
+        prev_angle = a
+
+
+# --- Main toolpath generator ---
+
+def generate_toolpath(reference: VoxelGrid, stock_radius: float,
+                      tool: Tool | ToolProfile, angles: list[float] | None = None,
+                      stepover: float = 0.5, feedrate: float = 600.0,
+                      depth_step: float = 1.0,
+                      fixture_end: str = "max",
+                      stock: VoxelGrid | None = None,
+                      y_step: float | None = None,
+                      z_step: float | None = None,
+                      continuous: bool = False) -> GCodeProgram:
+    """Generate 4-axis toolpath.
+
+    Two modes:
+    - continuous=False: Batched angle-interleaved scanlines (default)
+    - continuous=True: Continuous 4-axis — A rotates smoothly during Y sweeps,
+      no retract-rotate cycles.
+
+    Args:
+        stepover: X step between slices (mm).
+        y_step: Y step between scanline positions (mm).
+        z_step: Z scan resolution for safe-Z computation (mm).
+        stock: If provided, used for material-aware scanline skipping.
+        continuous: If True, use continuous 4-axis mode.
+    """
+    if continuous:
+        return _generate_continuous(
+            reference, stock_radius, tool, stepover=stepover,
+            feedrate=feedrate, fixture_end=fixture_end, stock=stock,
+            y_step=y_step, z_step=z_step)
+
+    if angles is None:
+        angles = [0.0, 90.0, 180.0, 270.0]
+
+    safe_z_height = stock_radius + 5.0
+    retract_z = stock_radius + 2.0
+    rotation_clear_z = stock_radius + 1.0  # clearance for A-axis rotation
+    res = reference.resolution
+    max_r = getattr(tool, 'max_radius', getattr(tool, 'radius', 2.0))
+    origin = reference.origin
+    shape = np.array(reference.shape)
+
+    # Toolpath step sizes
+    if y_step is None:
+        y_step = max(res, 0.3)
+    if z_step is None:
+        z_step = max(res, 0.3)
+
+    # Pre-compute forbidden zones for each angle
+    print(f"  Computing safe-Z data ({len(angles)} angles)...")
+    forbidden_zones = {}
+    for angle in angles:
+        forbidden = _compute_3d_forbidden(reference, tool, angle)
+        forbidden_zones[angle] = forbidden
+        print(f"    Angle {angle}: 3D forbidden ({np.count_nonzero(forbidden):,})")
+    print(f"  Safe-Z data done. Generating G-code...")
+
+    # X positions
+    nx = reference.shape[AX.rotary]
+    all_x = np.arange(nx) * res + origin[AX.rotary] + res / 2
+    x_margin = max(2, int(np.ceil(max_r / res)) + 1)
+    x_positions = all_x[x_margin:-x_margin]
+    x_step_vox = max(1, int(round(stepover / res)))
+    x_positions = x_positions[::x_step_vox]
+    if fixture_end != "max":
+        x_positions = x_positions[::-1]
+
+    # Y positions in machine space
+    y_range = stock_radius + max_r
+    y_machine_positions = np.arange(-y_range, y_range + y_step, y_step)
+
+    # Cylinder surface profile (fallback if no stock heightmap)
+    stock_surface_z = np.array([_stock_surface_z(stock_radius, float(y))
+                                 for y in y_machine_positions])
+
+    z_scan = np.arange(stock_radius, -stock_radius, -z_step)
+
+    # Spindle clearance depth limit
+    spindle_max_depth = -stock_radius  # default: no limit
+    if isinstance(tool, Tool):
+        spindle_max_depth = -(tool.spindle_clearance_z - stock_radius)
+
+    print(f"  Toolpath: {len(x_positions)} X × {len(angles)} angles, "
+          f"{len(y_machine_positions)} Y, {len(z_scan)} Z "
+          f"(steps: x={stepover} y={y_step} z={z_step}mm)")
+    if isinstance(tool, Tool):
+        print(f"  Spindle depth limit: Z >= {spindle_max_depth:.1f}mm")
+
+    # Working stock copy for intermediate simulation
+    stock_sim = None
+    if stock is not None:
+        stock_sim = VoxelGrid(size_mm=tuple(stock.size_mm),
+                              resolution=stock.resolution,
+                              origin=stock.origin.copy())
+        stock_sim.data[:] = stock.data
+
+    # Pre-compute stock heightmaps for all angles
+    stock_hmaps = {}
+    if stock_sim is not None:
+        for angle in angles:
+            stock_hmaps[angle] = _compute_stock_heightmap(
+                stock_sim, angle, origin, res, shape)
+
+    # G-code preamble
+    lines = []
+    lines.append(f"; Interleaved 4-axis toolpath: X-first, all angles per X")
+    lines.append(f"; {len(x_positions)} X × {len(angles)} angles, "
+                 f"{len(y_machine_positions)} Y, {len(z_scan)} Z")
+    lines.append(f"G0 Z{safe_z_height}")
+    lines.append("M3 S12000")
+    lines.append(f"F{feedrate}")
+
+    total_cut = 0
+    total_skipped = 0
+    forward_y = True
+    sim_line_start = len(lines)
+
+    # Batch X positions per angle to balance interleaving vs travel.
+    # Within each batch, continuous X stepping at one angle (efficient).
+    # Between batches, rotate to next angle (batch_size angle changes per batch).
+    x_batch_size = max(1, min(10, len(x_positions) // 4))
+    n_x = len(x_positions)
+    n_batches = (n_x + x_batch_size - 1) // x_batch_size
+
+    print(f"  Batching: {n_batches} groups × {x_batch_size} X × {len(angles)} angles")
+
+    for batch_idx in range(n_batches):
+        x_start = batch_idx * x_batch_size
+        x_end = min(x_start + x_batch_size, n_x)
+        x_batch = x_positions[x_start:x_end]
+
+        for angle in angles:
+            forbidden = forbidden_zones[angle]
+            stock_hmap = stock_hmaps.get(angle)
+            a_rad = np.radians(-angle)
+            cos_a, sin_a = np.cos(a_rad), np.sin(a_rad)
+
+            # Retract + rotate to this angle
+            lines.append(f"G0 Z{rotation_clear_z:.3f}")
+            lines.append(f"G0 A{angle}")
+
+            first_in_angle = True
+
+            for x_m in x_batch:
+                x_val = float(x_m)
+                ix = int((x_m - origin[0]) / res)
+                if ix < 0 or ix >= shape[0]:
+                    continue
+
+                y_order = y_machine_positions if forward_y else y_machine_positions[::-1]
+                y_arr = np.asarray(y_order)
+                n_y = len(y_order)
+
+                # --- Compute safe-Z profile from 3D forbidden zone ---
+                safe_zs = np.full(n_y, retract_z)
+                still_searching = np.ones(n_y, dtype=bool)
+                for z_idx in range(len(z_scan)):
+                    if not np.any(still_searching):
+                        break
+                    z_m = z_scan[z_idx]
+                    wp_y = y_arr * cos_a - z_m * sin_a
+                    wp_z = y_arr * sin_a + z_m * cos_a
+                    iy = ((wp_y - origin[1]) / res).astype(np.intp)
+                    iz = ((wp_z - origin[2]) / res).astype(np.intp)
+                    in_bounds = ((iy >= 0) & (iy < shape[1]) &
+                                 (iz >= 0) & (iz < shape[2]) &
+                                 still_searching)
+                    check_idx = np.where(in_bounds)[0]
+                    if len(check_idx) > 0:
+                        is_forbidden = forbidden[ix, iy[check_idx], iz[check_idx]]
+                        still_searching[check_idx[is_forbidden]] = False
+                    safe_zs[still_searching] = z_m
+
+                # Safety margin: 1.5× resolution to prevent overcut from sweep
+                safe_zs = safe_zs + 1.5 * res
+                safe_zs = np.clip(safe_zs, -stock_radius, retract_z)
+
+                # Spindle clearance depth limit
+                safe_zs = np.maximum(safe_zs, spindle_max_depth)
+
+                # --- Stock surface profile ---
+                if stock_hmap is not None:
+                    stock_zs = _stock_heightmap_profile(
+                        stock_hmap, angle, ix, y_arr, origin, res, shape, stock_radius)
+                else:
+                    stock_zs = stock_surface_z.copy()
+                    if not forward_y:
+                        stock_zs = stock_zs[::-1]
+
+                # Local retract
+                cutting_mask = (safe_zs < stock_radius) & (stock_zs > safe_zs + res * 0.5)
+                if np.any(cutting_mask):
+                    local_clear = float(np.max(safe_zs[cutting_mask])) + 3.0
+                else:
+                    local_clear = retract_z
+                local_clear = min(local_clear, retract_z)
+
+                # Generate scanline (continuous X stepping within angle batch)
+                n = _emit_scanline(
+                    lines, y_order, safe_zs, stock_zs,
+                    x_val, angle, feedrate, local_clear, stock_radius, res,
+                    is_first_scanline=first_in_angle)
+
+                if n > 0:
+                    total_cut += n
+                    first_in_angle = False
+                else:
+                    total_skipped += 1
+
+                forward_y = not forward_y
+
+        # After each batch: simulate and update stock heightmaps
+        if stock_sim is not None:
+            new_lines = lines[sim_line_start:]
+            if new_lines:
+                batch_prog = parse_gcode('\n'.join(new_lines), name=f"batch_{batch_idx}")
+                _simulate_angle_on_stock(stock_sim, tool, batch_prog, 0.0)
+                sim_line_start = len(lines)
+                for angle in angles:
+                    stock_hmaps[angle] = _compute_stock_heightmap(
+                        stock_sim, angle, origin, res, shape)
+
+    lines.append("M5")
+    lines.append(f"G0 Z{safe_z_height}")
+    lines.append("G28")
+
+    print(f"  Scanlines with cuts: {total_cut}, skipped: {total_skipped}")
+
+    return parse_gcode('\n'.join(lines), name="interleaved_4axis")
+
+
+# --- Continuous 4-axis toolpath ---
+
+def _generate_continuous(reference: VoxelGrid, stock_radius: float,
+                          tool: Tool | ToolProfile,
+                          stepover: float = 0.5, feedrate: float = 600.0,
+                          fixture_end: str = "max",
+                          stock: VoxelGrid | None = None,
+                          y_step: float | None = None,
+                          z_step: float | None = None) -> GCodeProgram:
+    """Continuous 4-axis toolpath: A rotates smoothly during Y sweeps.
+
+    At each X position, the tool sweeps Y while A rotates by 90° per sweep.
+    Four Y sweeps = one full revolution. No retract-rotate-plunge cycles.
+
+    The tool traces a helical path around the workpiece, carving as it goes.
+    Between X steps, only a small Z lift is needed (continuous X stepping).
+    """
+    safe_z_height = stock_radius + 5.0
+    retract_z = stock_radius + 2.0
+    res = reference.resolution
+    max_r = getattr(tool, 'max_radius', getattr(tool, 'radius', 2.0))
+    origin = reference.origin
+    shape = np.array(reference.shape)
+
+    if y_step is None:
+        y_step = max(res, 0.3)
+    if z_step is None:
+        z_step = max(res, 0.3)
+
+    # Spindle depth limit
+    spindle_max_depth = -stock_radius
+    if isinstance(tool, Tool):
+        spindle_max_depth = -(tool.spindle_clearance_z - stock_radius)
+
+    # Pre-compute forbidden zones at 15° intervals (24 zones)
+    a_step_deg = 15.0
+    zone_angles = np.arange(0, 360, a_step_deg)
+    print(f"  Computing forbidden zones at {len(zone_angles)} angles (every {a_step_deg}°)...")
+    forbidden_zones = {}
+    for angle in zone_angles:
+        forbidden_zones[angle] = _compute_3d_forbidden(reference, tool, angle)
+    print(f"  Forbidden zones done.")
+
+    # X positions
+    nx = reference.shape[AX.rotary]
+    all_x = np.arange(nx) * res + origin[AX.rotary] + res / 2
+    x_margin = max(2, int(np.ceil(max_r / res)) + 1)
+    x_positions = all_x[x_margin:-x_margin]
+    x_step_vox = max(1, int(round(stepover / res)))
+    x_positions = x_positions[::x_step_vox]
+    if fixture_end != "max":
+        x_positions = x_positions[::-1]
+
+    # Y positions
+    y_range = stock_radius + max_r
+    y_machine_positions = np.arange(-y_range, y_range + y_step, y_step)
+    n_y = len(y_machine_positions)
+
+    z_scan = np.arange(stock_radius, -stock_radius, -z_step)
+
+    # Each Y sweep covers 90° of A rotation. 4 sweeps = 360°.
+    sweeps_per_x = 4
+    a_per_sweep = 360.0 / sweeps_per_x  # 90°
+
+    print(f"  Continuous 4-axis: {len(x_positions)} X × {sweeps_per_x} sweeps, "
+          f"{n_y} Y, {len(z_scan)} Z")
+    if isinstance(tool, Tool):
+        print(f"  Spindle depth limit: Z >= {spindle_max_depth:.1f}mm")
+
+    lines = []
+    lines.append(f"; Continuous 4-axis toolpath")
+    lines.append(f"; {len(x_positions)} X × {sweeps_per_x} sweeps/X, "
+                 f"{n_y} Y, {len(zone_angles)} forbidden zones")
+    lines.append(f"G0 Z{safe_z_height}")
+    lines.append("M3 S12000")
+    lines.append(f"F{feedrate}")
+
+    total_cut = 0
+    forward_y = True
+    a_offset = 0.0  # cumulative A offset across X positions
+
+    for x_idx, x_m in enumerate(x_positions):
+        x_val = float(x_m)
+        ix = int((x_m - origin[0]) / res)
+        if ix < 0 or ix >= shape[0]:
+            continue
+
+        for sweep in range(sweeps_per_x):
+            a_start = a_offset + sweep * a_per_sweep
+            a_end = a_start + a_per_sweep
+
+            y_order = y_machine_positions if forward_y else y_machine_positions[::-1]
+
+            # Build the continuous path: for each Y position, compute A and safe-Z
+            y_arr = np.asarray(y_order, dtype=np.float64)
+            # Linearly interpolate A across Y positions
+            a_arr = np.linspace(a_start, a_end, n_y)
+
+            # Compute safe-Z at each (Y, A) point
+            safe_zs = np.full(n_y, retract_z)
+
+            for yi in range(n_y):
+                a_deg = float(a_arr[yi]) % 360
+                # Find nearest pre-computed forbidden zone
+                zone_idx = int(round(a_deg / a_step_deg)) % len(zone_angles)
+                zone_angle = zone_angles[zone_idx]
+                forbidden = forbidden_zones[zone_angle]
+
+                # Z-scan at this (ix, y, a)
+                a_rad = np.radians(-a_deg)
+                cos_a, sin_a = np.cos(a_rad), np.sin(a_rad)
+                y_m = float(y_arr[yi])
+
+                best_z = retract_z
+                for z_m in z_scan:
+                    wp_y = y_m * cos_a - z_m * sin_a
+                    wp_z = y_m * sin_a + z_m * cos_a
+                    iy_v = int((wp_y - origin[1]) / res)
+                    iz_v = int((wp_z - origin[2]) / res)
+                    if 0 <= iy_v < shape[1] and 0 <= iz_v < shape[2]:
+                        if forbidden[ix, iy_v, iz_v]:
+                            break
+                    best_z = z_m
+                safe_zs[yi] = best_z
+
+            # Safety margin
+            safe_zs = safe_zs + 1.5 * res
+            safe_zs = np.clip(safe_zs, -stock_radius, retract_z)
+            safe_zs = np.maximum(safe_zs, spindle_max_depth)
+
+            # Check if anything to cut (stock surface approximation)
+            # Use cylinder surface as conservative check
+            y_abs = np.abs(y_arr)
+            stock_zs = np.where(
+                y_abs < stock_radius,
+                np.sqrt(np.maximum(0, stock_radius**2 - y_abs**2)),
+                -stock_radius)
+            cut_margin = res * 0.5
+            needs_cut = (stock_zs > safe_zs + cut_margin) & (safe_zs < stock_radius)
+
+            if not np.any(needs_cut):
+                forward_y = not forward_y
+                continue
+
+            # Find cut segment
+            cut_indices = np.where(needs_cut)[0]
+            seg_start = cut_indices[0]
+            seg_end = cut_indices[-1]
+
+            y_start = float(y_arr[seg_start])
+            z_first = float(safe_zs[seg_start])
+            a_first = float(a_arr[seg_start])
+
+            # Approach
+            if x_idx == 0 and sweep == 0:
+                lines.append(f"G0 Z{retract_z:.3f}")
+                lines.append(f"G0 X{x_val:.3f} Y{y_start:.3f} A{a_first:.3f}")
+                lines.append(f"G0 Z{z_first:.3f}")
+            else:
+                # Continuous: small lift, reposition, plunge
+                transition_z = z_first + 1.0
+                lines.append(f"G0 Z{transition_z:.3f}")
+                lines.append(f"G0 X{x_val:.3f} Y{y_start:.3f} A{a_first:.3f}")
+                lines.append(f"G0 Z{z_first:.3f}")
+
+            # Emit continuous cutting moves with simultaneous Y, Z, A
+            z_prev = z_first
+            z_threshold = res * 3
+            for i in range(seg_start, seg_end + 1):
+                y_i = float(y_arr[i])
+                z_i = float(safe_zs[i])
+                a_i = float(a_arr[i])
+
+                dz = abs(z_i - z_prev)
+                if dz < z_threshold:
+                    lines.append(f"G1 Y{y_i:.3f} Z{z_i:.3f} A{a_i:.3f} F{feedrate}")
+                else:
+                    # Big Z change: go safe first
+                    z_safe = max(z_prev, z_i)
+                    if z_safe > z_prev + 0.01:
+                        lines.append(f"G1 Z{z_safe:.3f} A{a_i:.3f} F{feedrate}")
+                    lines.append(f"G1 Y{y_i:.3f} A{a_i:.3f} F{feedrate}")
+                    if z_i < z_safe - 0.01:
+                        lines.append(f"G1 Z{z_i:.3f} F{feedrate}")
+
+                z_prev = z_i
+                total_cut += 1
+
+            forward_y = not forward_y
+
+        # Advance A offset for next X (so each X starts at a slightly different angle)
+        a_offset += a_per_sweep  # advance by 90° per X step
+
+    lines.append("M5")
+    lines.append(f"G0 Z{safe_z_height}")
+    lines.append("G28")
+
+    print(f"  Total cutting moves: {total_cut}")
+
+    return parse_gcode('\n'.join(lines), name="continuous_4axis")

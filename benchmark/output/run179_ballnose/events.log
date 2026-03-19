@@ -1,0 +1,26 @@
+# Simulation event log — 20 events from 20029 steps
+# Format: step | type | X,Y,Z | A | voxels | detail
+
+     2 | rapid_collision    | X=   0.00 Y=   0.00 Z=  19.00 | A=   0.0 |    29 | G0 rapid removed 29 voxels of stock material
+  4377 | rapid_collision    | X= -10.20 Y=   1.70 Z=  19.00 | A=   0.0 |     2 | G0 rapid removed 2 voxels of stock material
+  4447 | rapid_collision    | X=  -9.90 Y=  -1.90 Z=  19.00 | A=   0.0 |     5 | G0 rapid removed 5 voxels of stock material
+  4452 | rapid_collision    | X=  -9.90 Y=  -1.40 Z=  19.00 | A= 180.0 |     7 | G0 rapid removed 7 voxels of stock material
+  5329 | rapid_collision    | X=  -8.40 Y=   1.40 Z=  19.00 | A=   0.0 |     5 | G0 rapid removed 5 voxels of stock material
+  5352 | rapid_collision    | X=  -8.10 Y=  -1.30 Z=  19.00 | A=   0.0 |    11 | G0 rapid removed 11 voxels of stock material
+  6112 | rapid_collision    | X=  -7.20 Y=   0.20 Z=  19.00 | A=   0.0 |     2 | G0 rapid removed 2 voxels of stock material
+  6127 | rapid_collision    | X=  -6.90 Y=  -2.50 Z=  19.00 | A=   0.0 |     1 | G0 rapid removed 1 voxels of stock material
+  6142 | rapid_collision    | X=  -6.60 Y=   2.00 Z=  19.00 | A=   0.0 |     1 | G0 rapid removed 1 voxels of stock material
+  7662 | rapid_collision    | X=  -4.50 Y=  -0.70 Z=  19.00 | A=   0.0 |     8 | G0 rapid removed 8 voxels of stock material
+  7881 | rapid_collision    | X=  -3.30 Y=  -2.20 Z=  19.00 | A=   0.0 |     2 | G0 rapid removed 2 voxels of stock material
+ 11656 | rapid_collision    | X=   3.30 Y=   1.40 Z=  19.00 | A=  90.0 |     5 | G0 rapid removed 5 voxels of stock material
+ 11679 | rapid_collision    | X=   3.60 Y=  -1.60 Z=  19.00 | A=  90.0 |     9 | G0 rapid removed 9 voxels of stock material
+ 17359 | rapid_collision    | X=  12.90 Y=   1.70 Z=  19.00 | A=   0.0 |     2 | G0 rapid removed 2 voxels of stock material
+ 17432 | rapid_collision    | X=  13.20 Y=  -1.90 Z=  19.00 | A=   0.0 |     5 | G0 rapid removed 5 voxels of stock material
+ 17437 | rapid_collision    | X=  13.20 Y=  -1.40 Z=  19.00 | A= 180.0 |     7 | G0 rapid removed 7 voxels of stock material
+ 18314 | rapid_collision    | X=  14.70 Y=   1.70 Z=  19.00 | A=   0.0 |     4 | G0 rapid removed 4 voxels of stock material
+ 18337 | rapid_collision    | X=  15.00 Y=  -1.00 Z=  19.00 | A=   0.0 |    11 | G0 rapid removed 11 voxels of stock material
+ 19085 | rapid_collision    | X=  15.90 Y=   0.50 Z=  19.00 | A=   0.0 |     1 | G0 rapid removed 1 voxels of stock material
+ 19100 | rapid_collision    | X=  16.20 Y=  -2.50 Z=  19.00 | A=   0.0 |     1 | G0 rapid removed 1 voxels of stock material
+
+# Summary:
+#   rapid_collision: 20

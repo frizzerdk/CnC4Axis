@@ -37,7 +37,8 @@ class MachineConfig:
     name: str
     axes: Axes = field(default_factory=Axes)
     work_volume: tuple[float, float, float] = (400.0, 400.0, 400.0)
-    max_feedrate: float = 6000.0       # mm/min
+    max_feedrate: float = 6000.0       # mm/min (linear axes)
+    max_a_speed: float = 45.0          # deg/s (A-axis max rotation speed)
     max_spindle_rpm: int = 12000
     safe_retract_z: float = 30.0       # mm above work origin for safe moves
 

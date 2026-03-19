@@ -5,9 +5,11 @@ import pytest
 
 from cnc.voxel.grid import VoxelGrid
 from cnc.voxel.shapes import fill_cylinder
-from cnc.tool.geometry import BallNose, ToolAssembly
+from cnc.tool.geometry import BallNose, VBit, Tool
+from cnc.tool.collision import check_spindle_clearance, _check_footprint_collision
 from cnc.gcode.types import GCodeProgram, GMove
 from cnc.machine.config import SNAPMAKER_ARTISAN
+from cnc.machine.coordinates import machine_to_workpiece, rotate_footprint
 
 from benchmark.score import score_result, check_x_progression, compute_combined_score
 from benchmark.voxelize import make_helix_reference
@@ -126,7 +128,8 @@ class TestToolpath:
         """
         ref = make_helix_reference(resolution=2.0, stock_length=70.0,
                                    stock_diameter=35.0)
-        tool = BallNose(radius=2.0, flute_length=8.0)
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter)
 
         result = run_benchmark(
             reference=ref,
@@ -146,7 +149,8 @@ class TestToolpath:
         """Toolpath should remove material toward the target."""
         ref = make_helix_reference(resolution=2.0, stock_length=70.0,
                                    stock_diameter=35.0)
-        tool = BallNose(radius=2.0, flute_length=8.0)
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter)
 
         result = run_benchmark(
             reference=ref,
@@ -167,7 +171,8 @@ class TestToolpath:
         """Full pipeline returns a valid score dict."""
         ref = make_helix_reference(resolution=2.0, stock_length=70.0,
                                    stock_diameter=35.0)
-        tool = BallNose(radius=2.0, flute_length=8.0)
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter)
 
         result = run_benchmark(
             reference=ref,
@@ -188,7 +193,8 @@ class TestToolpath:
         """Full pipeline returns combined score with pass/fail checks."""
         ref = make_helix_reference(resolution=2.0, stock_length=70.0,
                                    stock_diameter=35.0)
-        tool = BallNose(radius=2.0, flute_length=8.0)
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter)
 
         result = run_benchmark(
             reference=ref,
@@ -331,31 +337,66 @@ class TestCombinedScore:
 
 
 class TestNogoGeometry:
-    def test_holder_footprint_above_shaft(self):
-        """Holder footprint should be above shaft footprint."""
-        tool = BallNose(radius=2.0, flute_length=8.0)
-        assembly = ToolAssembly(tool, shaft_radius=3.0, shaft_length=20.0,
-                                holder_radius=15.0, holder_length=30.0)
+    def test_stage1_footprint_above_cutter(self):
+        """Stage 1 footprint should be above cutter footprint."""
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter, stage1_radius=2.0, stage1_length=3.0,
+                    stage2_radius=3.0, stage2_length=3.0)
 
-        shaft = assembly.shaft_footprint(1.0)
-        holder = assembly.holder_footprint(1.0)
+        cutting = tool.cutting_footprint(1.0)
+        s1 = tool.stage1_footprint(1.0)
 
-        assert len(shaft) > 0
-        assert len(holder) > 0
-        # Holder Z values should be above shaft Z values
-        assert holder[:, 2].min() > shaft[:, 2].max()
+        assert len(cutting) > 0
+        assert len(s1) > 0
+        # Stage 1 Z values should be above cutter Z values
+        assert s1[:, 2].min() > cutting[:, 2].max()
 
-    def test_nogo_combines_shaft_and_holder(self):
-        """Nogo footprint = shaft + holder."""
-        tool = BallNose(radius=2.0, flute_length=8.0)
-        assembly = ToolAssembly(tool, shaft_radius=3.0, shaft_length=20.0,
-                                holder_radius=15.0, holder_length=30.0)
+    def test_stage2_above_stage1(self):
+        """Stage 2 footprint should be above stage 1 footprint."""
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter, stage1_radius=2.0, stage1_length=3.0,
+                    stage2_radius=3.0, stage2_length=3.0)
 
-        shaft = assembly.shaft_footprint(1.0)
-        holder = assembly.holder_footprint(1.0)
-        nogo = assembly.nogo_footprint(1.0)
+        s1 = tool.stage1_footprint(1.0)
+        s2 = tool.stage2_footprint(1.0)
 
-        assert len(nogo) == len(shaft) + len(holder)
+        assert len(s1) > 0
+        assert len(s2) > 0
+        assert s2[:, 2].min() > s1[:, 2].max()
+
+    def test_nogo_combines_stages(self):
+        """Nogo footprint = stage1 + stage2."""
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter, stage1_radius=2.0, stage1_length=3.0,
+                    stage2_radius=3.0, stage2_length=3.0)
+
+        s1 = tool.stage1_footprint(1.0)
+        s2 = tool.stage2_footprint(1.0)
+        nogo = tool.nogo_footprint(1.0)
+
+        assert len(nogo) == len(s1) + len(s2)
+
+    def test_stage2_wider_than_stage1(self):
+        """Stage 2 (r=3mm) should have larger XY extent than stage 1 (r=2mm)."""
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter, stage1_radius=2.0, stage1_length=3.0,
+                    stage2_radius=3.0, stage2_length=3.0)
+
+        s1 = tool.stage1_footprint(1.0)
+        s2 = tool.stage2_footprint(1.0)
+
+        s1_xy_max = max(s1[:, 0].max(), s1[:, 1].max())
+        s2_xy_max = max(s2[:, 0].max(), s2[:, 1].max())
+        assert s2_xy_max > s1_xy_max
+
+    def test_spindle_clearance_z(self):
+        """Spindle clearance should be flute + stage1 + stage2."""
+        cutter = VBit(angle_deg=20.0, tip_radius=0.15, flute_length=24.0,
+                      max_radius=3.175 / 2)
+        tool = Tool(cutter, stage1_radius=cutter.max_radius,
+                    stage1_length=3.0, stage2_radius=3.0, stage2_length=3.0)
+
+        assert tool.spindle_clearance_z == 24.0 + 3.0 + 3.0  # 30mm
 
     def test_fft_dilation_matches_loop(self):
         """FFT-based 3D forbidden zone must match the loop-based approach."""
@@ -366,7 +407,8 @@ class TestNogoGeometry:
         grid = VoxelGrid(size_mm=(10, 10, 10), resolution=1.0)
         grid.data[3:7, 3:7, 3:7] = 1  # cube of material
 
-        tool = BallNose(radius=2.0, flute_length=8.0)
+        cutter = BallNose(radius=2.0, flute_length=8.0)
+        tool = Tool(cutter)
         rfp = rotate_footprint(tool.get_footprint(1.0), 0.0)
 
         ref = grid.data > 0
@@ -402,18 +444,13 @@ class TestNogoGeometry:
             f"diff: {(forbidden_fft != forbidden_loop).sum()}")
 
     def test_low_overcut_at_multiple_resolutions(self):
-        """The 3D forbidden zone must keep overcut very low at all resolutions.
-
-        At coarse resolution (1-2mm), diagonal contour-following moves can
-        cause minor overcut at steep transitions. This should be <2% of
-        reference material.
-        """
-        from cnc.tool.geometry import VBit
-        for res in [1.0]:  # 2mm too coarse for reliable diagonal moves
+        """The 3D forbidden zone must keep overcut very low at all resolutions."""
+        for res in [1.0]:
             ref = make_helix_reference(resolution=res, stock_length=70.0,
                                        stock_diameter=35.0)
-            tool = VBit(angle_deg=20.0, tip_radius=0.15, flute_length=24.0,
-                        max_radius=3.175 / 2)
+            cutter = VBit(angle_deg=20.0, tip_radius=0.15, flute_length=24.0,
+                          max_radius=3.175 / 2)
+            tool = Tool(cutter)
             result = run_benchmark(
                 reference=ref, stock_radius=35.0 / 2.0, tool=tool,
                 stepover=res,
@@ -424,15 +461,171 @@ class TestNogoGeometry:
             assert pct < 2.0, (
                 f"Overcut {overcut} ({pct:.1f}%) at {res}mm — too high")
 
-    def test_holder_wider_than_shaft(self):
-        """Holder should have larger XY extent than shaft."""
-        tool = BallNose(radius=2.0, flute_length=8.0)
-        assembly = ToolAssembly(tool, shaft_radius=3.0, shaft_length=20.0,
-                                holder_radius=15.0, holder_length=30.0)
 
-        shaft = assembly.shaft_footprint(1.0)
-        holder = assembly.holder_footprint(1.0)
+class TestCollisionDetection:
+    """Tests for the full tool assembly collision model."""
 
-        shaft_xy_max = max(shaft[:, 0].max(), shaft[:, 1].max())
-        holder_xy_max = max(holder[:, 0].max(), holder[:, 1].max())
-        assert holder_xy_max > shaft_xy_max
+    # Snapmaker-like tool dimensions
+    FLUTE_LENGTH = 24.0
+    STAGE1_RADIUS = 1.6  # bit radius
+    STAGE1_LENGTH = 3.0
+    STAGE2_RADIUS = 3.0
+    STAGE2_LENGTH = 3.0
+    STOCK_RADIUS = 17.5
+
+    def _make_tool(self):
+        """Create the real Snapmaker V-bit tool."""
+        cutter = VBit(angle_deg=20.0, tip_radius=0.15, flute_length=self.FLUTE_LENGTH,
+                      max_radius=self.STAGE1_RADIUS)
+        return Tool(cutter,
+                    stage1_radius=self.STAGE1_RADIUS,
+                    stage1_length=self.STAGE1_LENGTH,
+                    stage2_radius=self.STAGE2_RADIUS,
+                    stage2_length=self.STAGE2_LENGTH)
+
+    def _make_stock_grid(self, resolution=1.0):
+        """Create a stock cylinder grid."""
+        diameter = self.STOCK_RADIUS * 2
+        # Grid large enough to hold the stock + some clearance
+        size = (50.0, diameter + 10, diameter + 10)
+        grid = VoxelGrid(size_mm=size, resolution=resolution)
+        fill_cylinder(grid, axis=AX.rotary, radius=self.STOCK_RADIUS)
+        return grid
+
+    # --- Confirmed-hit tests ---
+
+    def test_spindle_plane_collision(self):
+        """Spindle plane collision: tip at Z=-13mm, plane at Z=17mm < 17.5mm stock."""
+        tool = self._make_tool()
+        # spindle_clearance_z = 24 + 3 + 3 = 30mm
+        assert tool.spindle_clearance_z == 30.0
+
+        machine_z = -13.0
+        # Plane at -13 + 30 = 17mm. Stock surface = 17.5mm. 17 < 17.5 → collision
+        assert check_spindle_clearance(machine_z, tool.spindle_clearance_z,
+                                        self.STOCK_RADIUS) is True
+
+    def test_stage1_enters_stock(self):
+        """Stage 1 enters stock: tip at Z=-14mm, stage1 is inside the stock cylinder."""
+        tool = self._make_tool()
+        grid = self._make_stock_grid(resolution=1.0)
+
+        # Tip at machine Z=-14, A=0 → workpiece position (X, Y=-14, Z=0)
+        # Stage1 starts at flute_length=24 above tip, so in workpiece space
+        # it spans from Y=(-14+24)=10 to Y=(-14+24+3)=13 (after rotation).
+        # Stock surface at Z=0 extends to Y=17.5, so stage1 at Y=10..13 with
+        # r=1.6mm is inside the stock cylinder.
+        machine_pos = np.array([25.0, 0.0, -14.0])
+        a_angle = 0.0
+        wp = machine_to_workpiece(machine_pos, a_angle)
+
+        nogo_fp = rotate_footprint(tool.nogo_footprint(1.0), a_angle)
+        center_idx = grid.world_to_index(wp)[0]
+        count = _check_footprint_collision(grid, nogo_fp, center_idx)
+        assert count > 0, "Stage 1 should collide with stock at Z=-14mm"
+
+    def test_stage2_at_90deg_collision(self):
+        """Stage 2 at A=90° where wider stage rotates into stock."""
+        tool = self._make_tool()
+        grid = self._make_stock_grid(resolution=1.0)
+
+        # At A=90°, the Y/Z axes swap. Tool plunging deep enough that
+        # the wider stage2 (r=3mm) hits the stock.
+        machine_pos = np.array([25.0, 0.0, -14.0])
+        a_angle = 90.0
+        wp = machine_to_workpiece(machine_pos, a_angle)
+
+        nogo_fp = rotate_footprint(tool.nogo_footprint(1.0), a_angle)
+        center_idx = grid.world_to_index(wp)[0]
+        count = _check_footprint_collision(grid, nogo_fp, center_idx)
+        assert count > 0, "Stage 2 should collide at A=90° deep plunge"
+
+    # --- Near-miss tests ---
+
+    def test_spindle_plane_clears(self):
+        """Tip at Z=-12mm, spindle plane at Z=18mm > 17.5mm → NO collision."""
+        tool = self._make_tool()
+        machine_z = -12.0
+        # Plane at -12 + 30 = 18mm. Stock surface = 17.5mm. 18 > 17.5 → clear
+        assert check_spindle_clearance(machine_z, tool.spindle_clearance_z,
+                                        self.STOCK_RADIUS) is False
+
+    def test_stage1_just_clears_stock(self):
+        """Stage 1 (r=1.6mm) just above the stock surface → NO collision."""
+        tool = self._make_tool()
+        grid = self._make_stock_grid(resolution=1.0)
+
+        # With tip at Z=-6mm at A=0: stage1 starts at Y=(-6+24)=18 above center.
+        # Stock surface at Y=17.5. Stage1 at Y=18..21, r=1.6mm.
+        # Closest point of stage1 to center: Y=18, at r=1.6mm from axis.
+        # Stock at Y=18: sqrt(17.5² - 0²) = 17.5 at Y=0... no, stock is a
+        # cylinder along X with radius 17.5. In workpiece YZ plane, stock
+        # extends to sqrt(Y² + Z²) <= 17.5. Stage1 center at Y=18..21, Z≈0,
+        # so it's at radius Y=18 which is outside the 17.5 cylinder → clear.
+        machine_pos = np.array([25.0, 0.0, -6.0])
+        a_angle = 0.0
+        wp = machine_to_workpiece(machine_pos, a_angle)
+
+        nogo_fp = rotate_footprint(tool.nogo_footprint(1.0), a_angle)
+        center_idx = grid.world_to_index(wp)[0]
+        count = _check_footprint_collision(grid, nogo_fp, center_idx)
+        assert count == 0, f"Stage 1 should clear stock at Z=-6mm, got {count} hits"
+
+    def test_stage2_edge_outside_stock(self):
+        """Stage 2 (r=3mm) edge just outside stock cylinder at A=0 → NO collision."""
+        tool = self._make_tool()
+        grid = self._make_stock_grid(resolution=1.0)
+
+        # Shallow cut: tip at Z=-3mm. Stage2 starts at 24+3=27mm above tip,
+        # so Y=(-3+27)=24mm in workpiece. Well above 17.5mm stock.
+        machine_pos = np.array([25.0, 0.0, -3.0])
+        a_angle = 0.0
+        wp = machine_to_workpiece(machine_pos, a_angle)
+
+        nogo_fp = rotate_footprint(tool.nogo_footprint(1.0), a_angle)
+        center_idx = grid.world_to_index(wp)[0]
+        count = _check_footprint_collision(grid, nogo_fp, center_idx)
+        assert count == 0, f"Stage 2 should clear stock at Z=-3mm, got {count} hits"
+
+    # --- Rapid collision test ---
+
+    def test_rapid_through_stock_detected(self):
+        """During rapid, cutter passing through stock should be flagged."""
+        tool = self._make_tool()
+        grid = self._make_stock_grid(resolution=1.0)
+
+        # Rapid move at Z=-5, A=0: tool tip is 5mm into the stock from the top
+        machine_pos = np.array([25.0, 0.0, -5.0])
+        a_angle = 0.0
+        wp = machine_to_workpiece(machine_pos, a_angle)
+
+        cutting_fp = rotate_footprint(tool.cutting_footprint(1.0), a_angle)
+        center_idx = grid.world_to_index(wp)[0]
+        count = _check_footprint_collision(grid, cutting_fp, center_idx)
+        assert count > 0, "Rapid move through stock should detect cutter collision"
+
+    # --- Integration test: _fast_simulate collision tracking ---
+
+    def test_fast_simulate_tracks_collisions(self):
+        """_fast_simulate returns collision counts."""
+        from benchmark.runner import _fast_simulate
+        from cnc.gcode.parser import parse_gcode
+
+        tool = self._make_tool()
+        grid = self._make_stock_grid(resolution=1.0)
+
+        # G-code that plunges deep enough to cause spindle collision
+        gcode = """
+        G0 X25 Y0 Z20
+        G0 A0
+        G1 X25 Y0 Z-14 F600
+        G1 X25 Y5 Z-14 F600
+        """
+        program = parse_gcode(gcode, name="test")
+
+        result = _fast_simulate(grid, tool, program, stock_radius=self.STOCK_RADIUS)
+        assert 'nogo_collisions' in result
+        assert 'spindle_collisions' in result
+        assert 'rapid_collisions' in result
+        # At Z=-14, spindle plane at Z=16 < 17.5 → spindle collision
+        assert result['spindle_collisions'] > 0
